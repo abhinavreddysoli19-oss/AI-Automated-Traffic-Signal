@@ -1,0 +1,54 @@
+# ==============================================================================
+# AI Automated Traffic Signal Management System - Configuration
+# ==============================================================================
+
+# 1. Input Source Settings (Stage 1-5 prioritize uploaded/local .mp4 videos)
+video:
+  input_mode: "mp4"              # Future stages will also support "webcam" / "rtsp"
+  frame_skip: 2                  # Process every Nth frame on CPU for smoother playback
+  resize_width: 960              # Standardize frame width for consistent lane mapping
+
+# 2. YOLO Object Detection Settings
+detector:
+  model_path: "models/yolov8n.pt"
+  confidence_threshold: 0.35
+  imgsz: 640                     # 640 (higher accuracy) or 480 (faster CPU FPS)
+  device: "cpu"                  # Automatically uses CPU (change to "0" if CUDA GPU is added)
+  # COCO class IDs for road vehicles: 2=car, 3=motorcycle, 5=bus, 7=truck
+  target_classes:
+    2: "car"
+    3: "motorcycle"
+    5: "bus"
+    7: "truck"
+
+# 3. Indian Traffic PCU (Passenger Car Unit) Weights
+# Accounts for road space and clearance time in mixed Indian traffic
+pcu_weights:
+  motorcycle: 0.5
+  car: 1.0
+  bus: 2.5
+  truck: 3.0
+
+# 4. Traffic Density Thresholds (based on total PCU load per lane)
+density_thresholds:
+  low_max: 5.0                   # 0 to 5.0 PCU -> Low
+  moderate_max: 14.0             # >5.0 to 14.0 PCU -> Moderate
+  high_max: 25.0                 # >14.0 to 25.0 PCU -> High; above 25.0 -> Severe
+
+# 5. Adaptive Traffic Signal Timing Bounds (in seconds)
+signal:
+  min_green_seconds: 10
+  max_green_seconds: 60
+  base_green_seconds: 10
+  seconds_per_pcu: 1.8           # Extra green time added per PCU unit
+  yellow_seconds: 3
+  all_red_seconds: 1
+  fixed_timer_seconds: 30        # Baseline fixed timer used for comparison mode
+
+# 6. Default Normalized Lane Polygons (0.0 to 1.0 of frame width/height)
+# Used when running a single wide-angle intersection video
+lanes:
+  Lane 1 (North): [[0.05, 0.15], [0.45, 0.15], [0.45, 0.48], [0.05, 0.48]]
+  Lane 2 (East):  [[0.55, 0.15], [0.95, 0.15], [0.95, 0.48], [0.55, 0.48]]
+  Lane 3 (South): [[0.55, 0.52], [0.95, 0.52], [0.95, 0.90], [0.55, 0.90]]
+  Lane 4 (West):  [[0.05, 0.52], [0.45, 0.52], [0.45, 0.90], [0.05, 0.90]]

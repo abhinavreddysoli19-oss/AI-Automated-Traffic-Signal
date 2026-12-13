@@ -1,0 +1,17 @@
+# Python Virtual Environment & Cache
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Downloaded YOLO Weights & Large Media
+models/*.pt
+data/sample_videos/*.mp4
+data/sample_videos/*.avi
+data/logs/*.csv
+
+# IDE & OS Files
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

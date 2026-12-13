@@ -1,0 +1,390 @@
+"""Integrated Stage 3 pipeline: YOLO detection + lane counting + PCU density."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+import time
+from typing import Iterator
+
+import cv2
+import numpy as np
+import pandas as pd
+
+from src.density_estimator import DensityEstimator, LaneDensity
+from src.detector import Detection, DetectionResult, VehicleDetector
+from src.lane_counter import LaneCounter, LaneStats
+from src.signal_controller import SignalController, SignalSnapshot, draw_signal_panel
+from src.utils import draw_hud_panel, load_config, resize_frame
+
+
+@dataclass
+class FrameTrafficAnalysis:
+    """Complete detection, per-lane counts, density, and optional signal state."""
+
+    detection_result: DetectionResult
+    lane_stats: dict[str, LaneStats]
+    unassigned_detections: list[Detection]
+    lane_densities: dict[str, LaneDensity]
+    busiest_lane: LaneDensity | None
+    signal_snapshot: SignalSnapshot | None = None
+
+
+class TrafficAnalyzer:
+    """Combines VehicleDetector, LaneCounter, DensityEstimator, and optional SignalController."""
+
+    def __init__(
+        self,
+        detector: VehicleDetector,
+        lane_counter: LaneCounter,
+        density_estimator: DensityEstimator,
+        signal_controller: SignalController | None = None,
+    ) -> None:
+        self.detector = detector
+        self.lane_counter = lane_counter
+        self.density_estimator = density_estimator
+        self.signal_controller = signal_controller
+
+    @classmethod
+    def from_config(
+        cls,
+        config_path: str | Path = "config/settings.yaml",
+        signal_controller: SignalController | None = None,
+    ) -> TrafficAnalyzer:
+        """Build a TrafficAnalyzer using settings from YAML config."""
+        return cls(
+            detector=VehicleDetector.from_config(config_path),
+            lane_counter=LaneCounter.from_config(config_path),
+            density_estimator=DensityEstimator.from_config(config_path),
+            signal_controller=signal_controller,
+        )
+
+    def analyze_frame(
+        self,
+        frame: np.ndarray,
+        elapsed_seconds: float = 0.0,
+    ) -> FrameTrafficAnalysis:
+        """Run detection, lane mapping, PCU density, and optional signal step."""
+        detection_result = self.detector.detect(frame)
+        lane_stats, unassigned = self.lane_counter.assign_detections(
+            detection_result, frame.shape
+        )
+        lane_densities = self.density_estimator.estimate_all(lane_stats)
+        busiest_lane = self.density_estimator.get_busiest_lane(lane_densities)
+        signal_snapshot = (
+            self.signal_controller.step(elapsed_seconds, lane_densities)
+            if self.signal_controller is not None
+            else None
+        )
+        return FrameTrafficAnalysis(
+            detection_result=detection_result,
+            lane_stats=lane_stats,
+            unassigned_detections=unassigned,
+            lane_densities=lane_densities,
+            busiest_lane=busiest_lane,
+            signal_snapshot=signal_snapshot,
+        )
+
+    def annotate_frame(
+        self,
+        frame: np.ndarray,
+        analysis: FrameTrafficAnalysis,
+        frame_index: int | None = None,
+    ) -> np.ndarray:
+        """Render lane polygons, vehicle boxes, density badges, and compact HUD."""
+        density_levels = {
+            name: item.density_level for name, item in analysis.lane_densities.items()
+        }
+        pcu_scores = {name: item.pcu_score for name, item in analysis.lane_densities.items()}
+
+        with_lanes = self.lane_counter.draw_lanes(
+            frame,
+            lane_stats=analysis.lane_stats,
+            density_levels=density_levels,
+            pcu_scores=pcu_scores,
+        )
+        annotated = self.detector.annotate_frame(
+            with_lanes,
+            analysis.detection_result,
+            show_hud=False,
+        )
+
+        busiest_text = (
+            f"Busiest: {analysis.busiest_lane.lane_name} "
+            f"(PCU {analysis.busiest_lane.pcu_score:.1f}, {analysis.busiest_lane.density_level})"
+            if analysis.busiest_lane is not None
+            else "Busiest: N/A"
+        )
+        total_pcu = round(sum(pcu_scores.values()), 1)
+        frame_tag = f" | Frame: {frame_index}" if frame_index is not None else ""
+        hud_lines = [
+            f"Total: {analysis.detection_result.total_count} veh | "
+            f"In-Lanes PCU: {total_pcu:.1f}{frame_tag}",
+            busiest_text,
+        ]
+        draw_hud_panel(annotated, hud_lines, origin=(14, 10))
+        if analysis.signal_snapshot is not None:
+            annotated = draw_signal_panel(annotated, analysis.signal_snapshot)
+        return annotated
+
+
+@dataclass
+class VideoFrameEvent:
+    """Single processed video frame emitted by stream_video_analysis."""
+
+    frame_index: int
+    fps: float
+    annotated_frame: np.ndarray
+    analysis: FrameTrafficAnalysis
+    processing_fps: float = 0.0
+
+
+def build_lane_table_rows(analysis: FrameTrafficAnalysis) -> list[dict[str, object]]:
+    """Build tabular per-lane metrics suitable for dashboard display and logging."""
+    snap = analysis.signal_snapshot
+    rows: list[dict[str, object]] = []
+    for lane_name, density in analysis.lane_densities.items():
+        signal_state = snap.lane_states.get(lane_name, "N/A") if snap else "N/A"
+        wait_turns = snap.skipped_cycles.get(lane_name, 0) if snap else 0
+        counts = density.counts_by_class
+        rows.append(
+            {
+                "Lane": lane_name,
+                "Signal": signal_state,
+                "Vehicles": density.vehicle_count,
+                "Cars": counts.get("car", 0),
+                "Motorcycles": counts.get("motorcycle", 0),
+                "Buses": counts.get("bus", 0),
+                "Trucks": counts.get("truck", 0),
+                "PCU Load": density.pcu_score,
+                "Density": density.density_level,
+                "Wait Turns": wait_turns,
+            }
+        )
+    return rows
+
+
+def save_analysis_log(
+    records: list[dict[str, object]],
+    output_dir: str | Path = "data/logs",
+    filename_prefix: str = "traffic_run",
+) -> Path:
+    """Persist per-frame traffic and signal telemetry records to a timestamped CSV."""
+    if not records:
+        raise ValueError("Cannot save an empty analysis log.")
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_path = out_dir / f"{filename_prefix}_{timestamp}.csv"
+    pd.DataFrame(records).to_csv(out_path, index=False)
+    return out_path
+
+
+def stream_video_analysis(
+    video_path: str | Path,
+    analyzer: TrafficAnalyzer,
+    resize_width: int | None = 960,
+    frame_skip: int = 1,
+    max_frames: int | None = None,
+    signal_time_scale: float = 1.0,
+    read_counter: dict[str, int] | None = None,
+) -> Iterator[VideoFrameEvent]:
+    """Yield annotated frames and Stage 2-4 analysis results from an .mp4 video."""
+    source = Path(video_path)
+    if not source.exists():
+        raise FileNotFoundError(f"Video file not found: {source}")
+
+    cap = cv2.VideoCapture(str(source))
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video file with OpenCV: {source}")
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    effective_skip = max(1, int(frame_skip))
+    step_seconds = (effective_skip / float(fps)) * max(0.1, float(signal_time_scale))
+    frames_read = 0
+
+    try:
+        while True:
+            if max_frames is not None and frames_read >= max_frames:
+                break
+
+            ok, frame = cap.read()
+            if not ok:
+                break
+
+            frames_read += 1
+            if read_counter is not None:
+                read_counter["frames_read"] = frames_read
+
+            if (frames_read - 1) % effective_skip != 0:
+                continue
+
+            t_start = time.perf_counter()
+            resized = resize_frame(frame, resize_width)
+            analysis = analyzer.analyze_frame(resized, elapsed_seconds=step_seconds)
+            annotated = analyzer.annotate_frame(resized, analysis, frame_index=frames_read)
+            elapsed = max(1e-6, time.perf_counter() - t_start)
+            yield VideoFrameEvent(
+                frame_index=frames_read,
+                fps=float(fps),
+                annotated_frame=annotated,
+                analysis=analysis,
+                processing_fps=round(1.0 / elapsed, 2),
+            )
+    finally:
+        cap.release()
+
+
+def analyze_video(
+    video_path: str | Path,
+    analyzer: TrafficAnalyzer,
+    resize_width: int | None = 960,
+    frame_skip: int = 1,
+    display: bool = True,
+    output_path: str | Path | None = None,
+    max_frames: int | None = None,
+    signal_time_scale: float = 1.0,
+) -> dict[str, object]:
+    """Run Stage 3/4 traffic analysis across an .mp4 video and optionally save/display."""
+    effective_skip = max(1, int(frame_skip))
+    writer: cv2.VideoWriter | None = None
+    read_counter = {"frames_read": 0}
+
+    frames_processed = 0
+    lane_names = list(analyzer.lane_counter.lanes.keys())
+    pcu_sums: dict[str, float] = {name: 0.0 for name in lane_names}
+    count_sums: dict[str, int] = {name: 0 for name in lane_names}
+    peak_pcu: dict[str, float] = {name: 0.0 for name in lane_names}
+    last_levels: dict[str, str] = {name: "Low" for name in lane_names}
+    green_history: list[tuple[int, str, float, str]] = []
+    last_cycle_recorded = 0
+
+    try:
+        for event in stream_video_analysis(
+            video_path=video_path,
+            analyzer=analyzer,
+            resize_width=resize_width,
+            frame_skip=effective_skip,
+            max_frames=max_frames,
+            signal_time_scale=signal_time_scale,
+            read_counter=read_counter,
+        ):
+            analysis = event.analysis
+            annotated = event.annotated_frame
+
+            frames_processed += 1
+            for name, density in analysis.lane_densities.items():
+                pcu_sums[name] += density.pcu_score
+                count_sums[name] += density.vehicle_count
+                peak_pcu[name] = max(peak_pcu[name], density.pcu_score)
+                last_levels[name] = density.density_level
+
+            if analysis.signal_snapshot is not None:
+                snap = analysis.signal_snapshot
+                if snap.phase == "GREEN" and snap.cycle_count > last_cycle_recorded:
+                    last_cycle_recorded = snap.cycle_count
+                    green_history.append(
+                        (
+                            snap.cycle_count,
+                            snap.active_lane,
+                            snap.assigned_green_seconds,
+                            snap.selection_reason,
+                        )
+                    )
+
+            if output_path is not None:
+                if writer is None:
+                    out_file = Path(output_path)
+                    out_file.parent.mkdir(parents=True, exist_ok=True)
+                    h, w = annotated.shape[:2]
+                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                    out_fps = max(1.0, event.fps / effective_skip)
+                    writer = cv2.VideoWriter(str(out_file), fourcc, out_fps, (w, h))
+                writer.write(annotated)
+
+            if display:
+                cv2.imshow("AI Traffic Signal - Live Analysis (Press Q to Quit)", annotated)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), ord("Q"), 27):
+                    break
+    finally:
+        if writer is not None:
+            writer.release()
+        if display:
+            cv2.destroyAllWindows()
+
+    avg_pcu_by_lane = {
+        name: round(pcu_sums[name] / frames_processed, 2) if frames_processed > 0 else 0.0
+        for name in lane_names
+    }
+    avg_count_by_lane = {
+        name: round(count_sums[name] / frames_processed, 2) if frames_processed > 0 else 0.0
+        for name in lane_names
+    }
+
+    summary: dict[str, object] = {
+        "frames_read": read_counter["frames_read"],
+        "frames_processed": frames_processed,
+        "avg_count_by_lane": avg_count_by_lane,
+        "avg_pcu_by_lane": avg_pcu_by_lane,
+        "peak_pcu_by_lane": {name: round(val, 2) for name, val in peak_pcu.items()},
+        "final_density_levels": last_levels,
+    }
+    if analyzer.signal_controller is not None:
+        final_snap = analyzer.signal_controller.snapshot()
+        summary["signal_cycles"] = green_history
+        summary["final_signal_states"] = final_snap.lane_states
+        summary["final_signal_phase"] = final_snap.phase
+        summary["final_active_lane"] = final_snap.active_lane
+    return summary
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for Stage 3 traffic density analysis."""
+    parser = argparse.ArgumentParser(
+        description="Stage 3: Lane mapping & Indian PCU density estimation on .mp4 video."
+    )
+    parser.add_argument("--video", type=str, required=True, help="Path to input .mp4 video.")
+    parser.add_argument(
+        "--config", type=str, default="config/settings.yaml", help="Path to settings YAML."
+    )
+    parser.add_argument("--conf", type=float, default=None, help="Override confidence threshold.")
+    parser.add_argument("--frame-skip", type=int, default=None, help="Process every Nth frame.")
+    parser.add_argument("--save", type=str, default=None, help="Save annotated .mp4 output path.")
+    parser.add_argument("--no-display", action="store_true", help="Disable OpenCV GUI window.")
+    parser.add_argument("--max-frames", type=int, default=None, help="Max frames to read.")
+    return parser.parse_args()
+
+
+def main() -> None:
+    """CLI entrypoint for standalone Stage 3 testing."""
+    args = parse_args()
+    cfg = load_config(args.config)
+    video_cfg = cfg.get("video", {})
+
+    analyzer = TrafficAnalyzer.from_config(args.config)
+    if args.conf is not None:
+        analyzer.detector.confidence_threshold = args.conf
+
+    frame_skip = args.frame_skip if args.frame_skip is not None else video_cfg.get("frame_skip", 2)
+    resize_width = video_cfg.get("resize_width", 960)
+
+    summary = analyze_video(
+        video_path=args.video,
+        analyzer=analyzer,
+        resize_width=resize_width,
+        frame_skip=frame_skip,
+        display=not args.no_display,
+        output_path=args.save,
+        max_frames=args.max_frames,
+    )
+
+    print("Stage 3 Lane Density Summary:")
+    for key, value in summary.items():
+        print(f"  {key}: {value}")
+
+
+if __name__ == "__main__":
+    main()
