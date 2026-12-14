@@ -1,6 +1,6 @@
 # Core Computer Vision & AI
 ultralytics>=8.3.0
-opencv-python>=4.10.0
+opencv-python-headless>=4.10.0
 
 # Dashboard & Data Processing
 streamlit>=1.40.0
