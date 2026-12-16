@@ -9,9 +9,23 @@ models/*.pt
 data/sample_videos/*.mp4
 data/sample_videos/*.avi
 data/logs/*.csv
+data/ambulance_dataset/images/**/*.jpg
+data/ambulance_dataset/images/**/*.jpeg
+data/ambulance_dataset/images/**/*.png
+data/ambulance_dataset/images/**/*.webp
+data/ambulance_dataset/images/**/*.bmp
+data/ambulance_dataset/images/**/*.tif
+data/ambulance_dataset/images/**/*.tiff
+data/ambulance_dataset/labels/**/*.txt
+/runs/ambulance/
 
 # IDE & OS Files
 .vscode/
 .idea/
 Thumbs.db
 .DS_Store
+
+# Local datasets and databases
+data/ambulance_dataset/
+data/logs/*.sqlite3
+data/logs/*.db

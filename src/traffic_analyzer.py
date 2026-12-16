@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from src.density_estimator import DensityEstimator, LaneDensity
+from src.ambulance_detector import AmbulanceDetector, AmbulanceFrameStatus
 from src.detector import Detection, DetectionResult, VehicleDetector
 from src.emergency_detection import (
     EmergencyEvent,
@@ -49,6 +50,7 @@ class FrameTrafficAnalysis:
     junction_id: str | None = None
     coordination: dict[str, object] = field(default_factory=dict)
     communication_status: str = "LEGACY_SINGLE_JUNCTION"
+    ambulance_status: AmbulanceFrameStatus | None = None
 
 
 class TrafficAnalyzer:
@@ -65,6 +67,8 @@ class TrafficAnalyzer:
         congestion_predictor: CongestionPredictor | None = None,
         predictor: CongestionPredictor | None = None,
         junction_id: str | None = None,
+        ambulance_detector: AmbulanceDetector | None = None,
+        ambulance_priority_enabled: bool = True,
     ) -> None:
         self.congestion_predictor = congestion_predictor or predictor
         component_junction_ids: list[str] = []
@@ -93,6 +97,11 @@ class TrafficAnalyzer:
         self.signal_controller = signal_controller
         self.emergency_enabled = bool(emergency_enabled)
         self.emergency_provider = emergency_provider
+        self.ambulance_detector = ambulance_detector
+        self.ambulance_priority_enabled = bool(ambulance_priority_enabled)
+        self._ai_request_active = False
+        self._ai_request_track_id: int | None = None
+        self._ai_suppressed_track_ids: set[int] = set()
         self.junction_id = component_junction_ids[0] if component_junction_ids else None
         self.emergency_events: list[EmergencyEvent] = []
 
@@ -105,6 +114,7 @@ class TrafficAnalyzer:
         """Build a TrafficAnalyzer using settings from YAML config."""
         cfg = load_config(config_path)
         emergency_cfg = cfg.get("emergency", {})
+        ambulance_cfg = cfg.get("ambulance", {})
         prediction_cfg = cfg.get("prediction", {})
         density_estimator = DensityEstimator.from_config(config_path)
         congestion_predictor = None
@@ -126,6 +136,27 @@ class TrafficAnalyzer:
             signal_controller=signal_controller,
             emergency_enabled=bool(emergency_cfg.get("enabled", False)),
             congestion_predictor=congestion_predictor,
+            ambulance_detector=(
+                AmbulanceDetector(
+                    model_path=ambulance_cfg.get(
+                        "model_path", "models/ambulance_yolov8.pt"
+                    ),
+                    confidence_threshold=float(
+                        ambulance_cfg.get("confidence_threshold", 0.55)
+                    ),
+                    confirmation_frames=int(
+                        ambulance_cfg.get("confirmation_frames", 3)
+                    ),
+                    stale_frames=int(ambulance_cfg.get("stale_frames", 5)),
+                    device=str(ambulance_cfg.get("device", "cpu")),
+                    iou_threshold=float(ambulance_cfg.get("iou_threshold", 0.30)),
+                )
+                if bool(ambulance_cfg.get("enabled", True))
+                else None
+            ),
+            ambulance_priority_enabled=bool(
+                ambulance_cfg.get("priority_enabled", True)
+            ),
         )
 
     def analyze_frame(
@@ -142,6 +173,18 @@ class TrafficAnalyzer:
         )
         lane_densities = self.density_estimator.estimate_all(lane_stats)
         busiest_lane = self.density_estimator.get_busiest_lane(lane_densities)
+        ambulance_status = (
+            self.ambulance_detector.detect(frame, self.lane_counter)
+            if self.ambulance_detector is not None
+            else None
+        )
+        if ambulance_status is not None:
+            visible_track_ids = {
+                detection.track_id for detection in ambulance_status.detections
+            }
+            if ambulance_status.track_id is not None:
+                visible_track_ids.add(ambulance_status.track_id)
+            self._ai_suppressed_track_ids.intersection_update(visible_track_ids)
         lane_forecasts: dict[str, LaneForecast] = {}
         forecast_evaluations: list[ForecastEvaluation] = []
         if self.congestion_predictor is not None:
@@ -156,12 +199,49 @@ class TrafficAnalyzer:
         ):
             emergency_input = self.emergency_provider.get_signal()
 
+        if (
+            emergency_input is None
+            and ambulance_status is not None
+            and ambulance_status.model_available
+            and self.ambulance_priority_enabled
+        ):
+            if (
+                ambulance_status.request_active
+                and ambulance_status.lane_name
+                and ambulance_status.track_id
+                not in self._ai_suppressed_track_ids
+            ):
+                emergency_input = EmergencySignal(
+                    active=True,
+                    lane_name=ambulance_status.lane_name,
+                    source="ai_ambulance_detection",
+                    timestamp=observed_at or datetime.now(timezone.utc),
+                    junction_id=self.junction_id,
+                )
+                self._ai_request_active = True
+                self._ai_request_track_id = ambulance_status.track_id
+            elif self._ai_request_active:
+                emergency_input = EmergencySignal(
+                    active=False,
+                    source="ai_ambulance_detection",
+                    timestamp=observed_at or datetime.now(timezone.utc),
+                    junction_id=self.junction_id,
+                )
+                self._ai_request_active = False
+                self._ai_request_track_id = None
+
         emergency_status = "DISABLED"
         emergency_source = "none"
         emergency_priority_lane: str | None = None
         new_emergency_events: list[EmergencyEvent] = []
         if self.signal_controller is not None:
-            if self.emergency_enabled:
+            is_ai_ambulance_input = (
+                isinstance(emergency_input, EmergencySignal)
+                and emergency_input.source == "ai_ambulance_detection"
+            )
+            if self.emergency_enabled or (
+                is_ai_ambulance_input and self.ambulance_priority_enabled
+            ):
                 signal_snapshot = self.signal_controller.step(
                     elapsed_seconds, lane_densities, emergency_input=emergency_input
                 )
@@ -203,8 +283,22 @@ class TrafficAnalyzer:
                         lane,
                         source,
                     )
+                if (
+                    ambulance_status is not None
+                    and ambulance_status.state in ("CONFIRMED", "LANE_UNCERTAIN")
+                ):
+                    emergency_status = "AI PRIORITY DISABLED"
             new_emergency_events = self.signal_controller.drain_emergency_events()
             self.emergency_events.extend(new_emergency_events)
+            if any(
+                event.source == "ai_ambulance_detection"
+                and event.status in ("TIMED_OUT", "REJECTED", "INVALID", "EXPIRED")
+                for event in new_emergency_events
+            ):
+                if self._ai_request_track_id is not None:
+                    self._ai_suppressed_track_ids.add(self._ai_request_track_id)
+                self._ai_request_active = False
+                self._ai_request_track_id = None
             if any(event.status == "LOST" for event in new_emergency_events):
                 emergency_status = "INPUT LOST — RECOVERING"
             elif any(
@@ -234,6 +328,7 @@ class TrafficAnalyzer:
             lane_forecasts=lane_forecasts,
             forecast_evaluations=forecast_evaluations,
             junction_id=self.junction_id,
+            ambulance_status=ambulance_status,
         )
 
     def annotate_frame(
@@ -276,6 +371,11 @@ class TrafficAnalyzer:
         draw_hud_panel(annotated, hud_lines, origin=(14, 10))
         if analysis.signal_snapshot is not None:
             annotated = draw_signal_panel(annotated, analysis.signal_snapshot)
+        if self.ambulance_detector is not None and analysis.ambulance_status is not None:
+            annotated = self.ambulance_detector.annotate_frame(
+                annotated,
+                analysis.ambulance_status,
+            )
         return annotated
 
 

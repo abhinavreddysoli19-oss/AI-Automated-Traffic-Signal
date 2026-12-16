@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Literal, Protocol
 
 
-EmergencySource = Literal["external", "demo"]
+EmergencySource = Literal["external", "demo", "ai_ambulance_detection"]
 
 
 @dataclass(frozen=True)
@@ -21,12 +21,16 @@ class EmergencySignal:
     route_id: str | None = None
     route_junction_ids: tuple[str, ...] = ()
     route_lane_names: tuple[str, ...] = ()
+    junction_id: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.active) is not bool:
             raise ValueError("EmergencySignal.active must be a bool.")
-        if self.source not in ("external", "demo"):
-            raise ValueError("EmergencySignal.source must be 'external' or 'demo'.")
+        if self.source not in ("external", "demo", "ai_ambulance_detection"):
+            raise ValueError(
+                "EmergencySignal.source must be 'external', 'demo', or "
+                "'ai_ambulance_detection'."
+            )
         if not isinstance(self.timestamp, datetime) or self.timestamp.tzinfo is None:
             raise ValueError("EmergencySignal.timestamp must be timezone-aware.")
         if self.active and (
@@ -35,6 +39,10 @@ class EmergencySignal:
             raise ValueError("An active EmergencySignal must include a lane_name.")
         if self.lane_name is not None and not isinstance(self.lane_name, str):
             raise ValueError("EmergencySignal.lane_name must be a string or None.")
+        if self.junction_id is not None and (
+            not isinstance(self.junction_id, str) or not self.junction_id.strip()
+        ):
+            raise ValueError("EmergencySignal.junction_id must be a non-empty string.")
         if self.route_id is not None:
             if not isinstance(self.route_id, str) or not self.route_id.strip():
                 raise ValueError("EmergencySignal.route_id must be non-empty.")

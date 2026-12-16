@@ -21,6 +21,17 @@ detector:
     5: "bus"
     7: "truck"
 
+# 2.1 Custom ambulance detector (does not fall back to COCO vehicle weights)
+ambulance:
+  enabled: true
+  model_path: "models/ambulance_yolov8.pt"
+  confidence_threshold: 0.55
+  confirmation_frames: 3
+  stale_frames: 5
+  iou_threshold: 0.30
+  device: "cpu"
+  priority_enabled: true
+
 # 3. Indian Traffic PCU (Passenger Car Unit) Weights
 # Accounts for road space and clearance time in mixed Indian traffic
 pcu_weights:

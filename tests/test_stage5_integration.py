@@ -6,8 +6,8 @@ import pandas as pd
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from app import discover_sample_videos
-from src.signal_controller import SignalController
+from app import discover_sample_videos, _signal_states_by_direction
+from src.signal_controller import SignalController, SignalSnapshot
 from src.traffic_analyzer import (
     TrafficAnalyzer,
     build_lane_table_rows,
@@ -24,6 +24,48 @@ def test_discover_sample_videos_prioritizes_clean_inputs(tmp_path: Path) -> None
     (tmp_path / "traffic_sample.mp4").write_bytes(b"0")
     found = discover_sample_videos(tmp_path)
     assert [p.name for p in found] == ["traffic_sample.mp4", "traffic_sample_stage4.mp4"]
+
+
+def test_signal_direction_panel_uses_unambiguous_controller_lane_states() -> None:
+    snapshot = SignalSnapshot(
+        active_lane="Lane 2 (East)",
+        phase="YELLOW",
+        remaining_seconds=1.0,
+        assigned_green_seconds=10.0,
+        lane_states={
+            "Lane 1 (North)": "RED",
+            "Lane 2 (East)": "YELLOW",
+            "Lane 3 (South)": "GREEN",
+            "Lane 4 (West)": "RED",
+        },
+        skipped_cycles={},
+        mode="adaptive",
+        cycle_count=1,
+        selection_reason="Test",
+    )
+
+    states = _signal_states_by_direction(snapshot)
+
+    assert states == {
+        "North": ("Lane 1 (North)", "RED"),
+        "East": ("Lane 2 (East)", "YELLOW"),
+        "South": ("Lane 3 (South)", "GREEN"),
+        "West": ("Lane 4 (West)", "RED"),
+    }
+
+    ambiguous = SignalSnapshot(
+        **{
+            **snapshot.__dict__,
+            "lane_states": {
+                **snapshot.lane_states,
+                "Eastbound": "GREEN",
+            },
+        }
+    )
+    assert _signal_states_by_direction(ambiguous)["East"] == (
+        None,
+        "Unavailable",
+    )
 
 
 def test_save_analysis_log_writes_valid_csv(tmp_path: Path) -> None:

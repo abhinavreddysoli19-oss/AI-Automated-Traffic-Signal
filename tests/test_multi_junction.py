@@ -263,6 +263,51 @@ def test_emergency_route_activates_one_junction_at_a_time_and_passes_on() -> Non
     assert second["JUNCTION-3"].signal_snapshot.emergency_lane is None
 
 
+def test_ai_route_advances_only_on_validated_arrival_updates() -> None:
+    from src.junction_coordinator import JunctionRuntime
+
+    configs = _three_configs()
+    runtimes = {
+        junction_id: JunctionRuntime(junction_id, _controller(junction_id))
+        for junction_id in configs
+    }
+    manager = JunctionManager(configs, runtimes=runtimes)
+    route = EmergencyRoute(
+        route_id="AI-AMBULANCE-1",
+        junction_ids=("JUNCTION-1", "JUNCTION-2", "JUNCTION-3"),
+        lane_names=("East", "North", "West"),
+        source="ai_ambulance_detection",
+    )
+    manager.add_route(route)
+    densities = _densities({"North": 1, "East": 1, "South": 1, "West": 1})
+
+    initial = manager.step_all(
+        {junction_id: densities for junction_id in configs},
+        elapsed_seconds=5,
+    )
+    assert initial["JUNCTION-1"].signal_snapshot.emergency_lane == "East"
+    assert initial["JUNCTION-2"].signal_snapshot.emergency_lane is None
+    assert manager.routes.route_status(route.route_id).current_junction_id == "JUNCTION-1"
+
+    manager.apply_route_arrival(
+        EmergencyArrivalUpdate(
+            route_id=route.route_id,
+            arrived_junction_id="JUNCTION-1",
+            timestamp=datetime.now(timezone.utc),
+            source="ai_ambulance_detection",
+        )
+    )
+    advanced = manager.step_all(
+        {junction_id: densities for junction_id in configs},
+        elapsed_seconds=0,
+    )
+
+    assert advanced["JUNCTION-1"].signal_snapshot.emergency_status == "RECOVERING"
+    assert advanced["JUNCTION-2"].signal_snapshot.emergency_lane == "North"
+    assert advanced["JUNCTION-2"].signal_snapshot.phase == "GREEN"
+    assert advanced["JUNCTION-3"].signal_snapshot.emergency_lane is None
+
+
 def test_one_junction_failure_does_not_stop_others() -> None:
     configs = _three_configs()
     from src.junction_coordinator import JunctionRuntime

@@ -233,6 +233,11 @@ def test_dashboard_renders_analytics_without_observations() -> None:
     assert not app_test.exception
     assert len(app_test.metric) == 4
     assert "Unavailable" in app_test.metric[0].value
+    assert any(
+        "Fixed vs Adaptive Performance Experiment" in heading.value
+        for heading in app_test.header
+    )
+    assert any("Start comparison" in button.label for button in app_test.button)
 
 
 @pytest.mark.parametrize("junction_id", ["JUNCTION-1", "JUNCTION-2", "JUNCTION-3"])

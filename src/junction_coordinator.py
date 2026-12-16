@@ -135,8 +135,15 @@ class EmergencyRoute:
             raise ValueError("Emergency route junction IDs must be non-empty.")
         if any(not name.strip() for name in self.lane_names):
             raise ValueError("Emergency route lane names must be non-empty.")
-        if self.source not in ("external", "demo"):
-            raise ValueError("Emergency route source must be external or demo.")
+        if self.source not in (
+            "external",
+            "demo",
+            "ai_ambulance_detection",
+        ):
+            raise ValueError(
+                "Emergency route source must be external, demo, or "
+                "ai_ambulance_detection."
+            )
         if self.timestamp.tzinfo is None or self.timestamp.utcoffset() is None:
             raise ValueError("Emergency route timestamp must be timezone-aware.")
         object.__setattr__(self, "route_id", self.route_id.strip())
@@ -157,8 +164,14 @@ class EmergencyArrivalUpdate:
             raise ValueError("Arrival route_id must be non-empty.")
         if not isinstance(self.arrived_junction_id, str) or not self.arrived_junction_id.strip():
             raise ValueError("Arrival arrived_junction_id must be non-empty.")
-        if self.source not in ("external", "demo"):
-            raise ValueError("Arrival source must be external or demo.")
+        if self.source not in (
+            "external",
+            "demo",
+            "ai_ambulance_detection",
+        ):
+            raise ValueError(
+                "Arrival source must be external, demo, or ai_ambulance_detection."
+            )
         if self.timestamp.tzinfo is None or self.timestamp.utcoffset() is None:
             raise ValueError("Arrival timestamp must be timezone-aware.")
         object.__setattr__(self, "timestamp", self.timestamp.astimezone(timezone.utc))
@@ -491,6 +504,10 @@ class JunctionCoordinator:
         current = self._route_status[update.route_id]
         if current.status != "ACTIVE":
             raise ValueError(f"Emergency route {update.route_id} is not active.")
+        if update.timestamp < current.updated_at:
+            raise ValueError(
+                "Arrival update timestamp cannot precede the current route progress."
+            )
         if update.arrived_junction_id != current.current_junction_id:
             raise ValueError(
                 f"Arrival update {update.arrived_junction_id} does not match "
@@ -710,11 +727,7 @@ class JunctionManager:
                 route_input = EmergencySignal(
                     active=True,
                     lane_name=route_status.current_lane,
-                    source=(
-                        "demo"
-                        if route_status.source == "demo"
-                        else "external"
-                    ),
+                    source=route_status.source,
                     timestamp=observed_at or datetime.now(timezone.utc),
                     route_id=route_status.route_id,
                     route_junction_ids=(
@@ -727,6 +740,7 @@ class JunctionManager:
                         if route_status.current_lane is not None
                         else ()
                     ),
+                    junction_id=route_status.current_junction_id,
                 )
             else:
                 route_statuses = ()

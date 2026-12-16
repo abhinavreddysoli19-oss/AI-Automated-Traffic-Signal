@@ -245,6 +245,14 @@ class SignalController:
 
     def _accept_emergency(self, signal: EmergencySignal) -> None:
         lane_name = signal.lane_name
+        if signal.junction_id is not None and signal.junction_id != self.junction_id:
+            self._record_emergency_event(
+                "INVALID",
+                "request_for_different_junction",
+                lane_name,
+                signal.source,
+            )
+            return
         if lane_name not in self.lane_names:
             self._record_emergency_event(
                 "INVALID", "unknown_priority_lane", lane_name, signal.source
@@ -472,11 +480,22 @@ class SignalController:
         self,
         lane_densities: dict[str, LaneDensity],
         coordination_context: dict[str, object] | None = None,
+        initial_lane: str | None = None,
     ) -> SignalSnapshot:
-        """On the very first frame, start GREEN on the highest-demand lane immediately."""
+        """Initialize GREEN from demand or an explicit shared lane on the first frame."""
+        if initial_lane is not None and initial_lane not in self.lane_names:
+            raise ValueError("initial_lane must be one of the configured lane names.")
         if not self._initialized_with_density:
             self._initialized_with_density = True
-            if self.mode == "adaptive" and lane_densities:
+            if initial_lane is not None:
+                self._start_green_phase(
+                    initial_lane,
+                    lane_densities,
+                    reason="Shared Initial Lane",
+                    increment_cycle=False,
+                    coordination_context=coordination_context,
+                )
+            elif self.mode == "adaptive" and lane_densities:
                 busiest = max(
                     self.lane_names,
                     key=lambda name: (
