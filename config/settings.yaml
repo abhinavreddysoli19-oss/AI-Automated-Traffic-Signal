@@ -62,7 +62,10 @@ prediction:
   minimum_observations: 3
   smoothing_window_observations: 3
   prediction_interval_seconds: 30
-  database_path: ":memory:"
+  database_path: "data/logs/congestion_history.sqlite3"
+
+dashboard:
+  stale_after_seconds: 300       # Analytics-session sample freshness; not equipment health
 
 # 8. Phase 4 example junction configurations
 # These remain independent: each junction needs its own observations, controller,
@@ -90,7 +93,7 @@ junctions:
       minimum_observations: 3
       smoothing_window_observations: 3
       prediction_interval_seconds: 30
-      database_path: ":memory:"
+      database_path: "data/logs/congestion_history.sqlite3"
     emergency:
       enabled: false
       timeout_seconds: 120
@@ -119,7 +122,7 @@ junctions:
       minimum_observations: 3
       smoothing_window_observations: 3
       prediction_interval_seconds: 30
-      database_path: ":memory:"
+      database_path: "data/logs/congestion_history.sqlite3"
     emergency:
       enabled: false
       timeout_seconds: 120
@@ -148,7 +151,7 @@ junctions:
       minimum_observations: 3
       smoothing_window_observations: 3
       prediction_interval_seconds: 30
-      database_path: ":memory:"
+      database_path: "data/logs/congestion_history.sqlite3"
     emergency:
       enabled: false
       timeout_seconds: 120

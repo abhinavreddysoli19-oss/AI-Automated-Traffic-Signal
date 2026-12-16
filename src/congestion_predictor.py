@@ -545,6 +545,95 @@ class CongestionPredictor:
             for row in rows
         ]
 
+    def prediction_history(
+        self, limit: int = 1000
+    ) -> list[dict[str, str | float | None]]:
+        """Return issued forecasts, including those still awaiting observations."""
+        if type(limit) is not int or limit < 1:
+            raise ValueError("Prediction history limit must be a positive integer.")
+        rows = self._connection.execute(
+            self._prediction_history_query(),
+            (self.junction_id, limit),
+        ).fetchall()
+        return self._prediction_history_records(rows)
+
+    @staticmethod
+    def _prediction_history_query() -> str:
+        return """
+            SELECT prediction_id, junction_id, lane_name, issued_at, target_at,
+                   actual_at, horizon_seconds, actual_elapsed_seconds,
+                   predicted_pcu, predicted_density_level, actual_pcu,
+                   actual_density_level, method
+            FROM congestion_predictions
+            WHERE junction_id = ?
+            ORDER BY issued_at DESC
+            LIMIT ?
+            """
+
+    @staticmethod
+    def _prediction_history_records(
+        rows: Sequence[sqlite3.Row],
+    ) -> list[dict[str, str | float | None]]:
+        return [
+            {
+                "prediction_id": row["prediction_id"],
+                "junction_id": row["junction_id"],
+                "lane_name": row["lane_name"],
+                "issued_at": row["issued_at"],
+                "target_at": row["target_at"],
+                "actual_at": row["actual_at"],
+                "horizon_seconds": row["horizon_seconds"],
+                "actual_elapsed_seconds": row["actual_elapsed_seconds"],
+                "predicted_pcu": row["predicted_pcu"],
+                "predicted_density_level": row["predicted_density_level"],
+                "actual_pcu": row["actual_pcu"],
+                "actual_density_level": row["actual_density_level"],
+                "method": row["method"],
+                "observation_status": (
+                    "observed" if row["actual_at"] is not None else "awaiting_observation"
+                ),
+            }
+            for row in rows
+        ]
+
+    @classmethod
+    def load_prediction_history(
+        cls,
+        database_path: str | Path,
+        junction_id: str,
+        limit: int = 1000,
+    ) -> list[dict[str, str | float | None]]:
+        """Read file-backed forecasts without creating or changing the database."""
+        if type(limit) is not int or limit < 1:
+            raise ValueError("Prediction history limit must be a positive integer.")
+        if not isinstance(junction_id, str) or not junction_id.strip():
+            raise ValueError("junction_id must be a non-empty string.")
+        database = str(database_path)
+        if database == ":memory:":
+            return []
+        path = Path(database)
+        if not path.exists():
+            return []
+
+        connection = sqlite3.connect(database, timeout=30.0)
+        connection.row_factory = sqlite3.Row
+        try:
+            table = connection.execute(
+                """
+                SELECT name FROM sqlite_master
+                WHERE type = 'table' AND name = 'congestion_predictions'
+                """
+            ).fetchone()
+            if table is None:
+                return []
+            rows = connection.execute(
+                cls._prediction_history_query(),
+                (junction_id.strip(), limit),
+            ).fetchall()
+            return cls._prediction_history_records(rows)
+        finally:
+            connection.close()
+
     def close(self) -> None:
         """Close the backing SQLite connection."""
         self._connection.close()

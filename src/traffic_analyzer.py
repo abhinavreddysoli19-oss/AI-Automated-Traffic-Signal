@@ -66,14 +66,34 @@ class TrafficAnalyzer:
         predictor: CongestionPredictor | None = None,
         junction_id: str | None = None,
     ) -> None:
+        self.congestion_predictor = congestion_predictor or predictor
+        component_junction_ids: list[str] = []
+        for component_id in (
+            junction_id,
+            signal_controller.junction_id if signal_controller is not None else None,
+            (
+                self.congestion_predictor.junction_id
+                if self.congestion_predictor is not None
+                else None
+            ),
+        ):
+            if component_id is None:
+                continue
+            if not isinstance(component_id, str) or not component_id.strip():
+                raise ValueError("Junction ID must be a non-empty string.")
+            component_junction_ids.append(component_id.strip())
+        if len(set(component_junction_ids)) > 1:
+            raise ValueError(
+                "Traffic analyzer, signal controller, and predictor junction IDs must match."
+            )
+
         self.detector = detector
         self.lane_counter = lane_counter
         self.density_estimator = density_estimator
         self.signal_controller = signal_controller
         self.emergency_enabled = bool(emergency_enabled)
         self.emergency_provider = emergency_provider
-        self.congestion_predictor = congestion_predictor or predictor
-        self.junction_id = junction_id
+        self.junction_id = component_junction_ids[0] if component_junction_ids else None
         self.emergency_events: list[EmergencyEvent] = []
 
     @classmethod
@@ -268,6 +288,8 @@ class VideoFrameEvent:
     annotated_frame: np.ndarray
     analysis: FrameTrafficAnalysis
     processing_fps: float = 0.0
+    observed_at: datetime | None = None
+    elapsed_seconds: float = 0.0
 
 
 def build_lane_table_rows(analysis: FrameTrafficAnalysis) -> list[dict[str, object]]:
@@ -359,10 +381,11 @@ def stream_video_analysis(
 
             t_start = time.perf_counter()
             resized = resize_frame(frame, resize_width)
+            observed_at = datetime.now(timezone.utc)
             analysis = analyzer.analyze_frame(
                 resized,
                 elapsed_seconds=step_seconds,
-                observed_at=datetime.now(timezone.utc),
+                observed_at=observed_at,
             )
             annotated = analyzer.annotate_frame(resized, analysis, frame_index=frames_read)
             elapsed = max(1e-6, time.perf_counter() - t_start)
@@ -372,6 +395,8 @@ def stream_video_analysis(
                 annotated_frame=annotated,
                 analysis=analysis,
                 processing_fps=round(1.0 / elapsed, 2),
+                observed_at=observed_at,
+                elapsed_seconds=step_seconds,
             )
     finally:
         cap.release()

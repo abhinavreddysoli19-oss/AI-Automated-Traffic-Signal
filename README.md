@@ -2,7 +2,7 @@
 
 An end-to-end computer-vision and AI-driven **Adaptive Traffic Signal Management System** tailored for mixed Indian road conditions. Built with **Python**, **OpenCV**, **YOLOv8 (Ultralytics)**, and **Streamlit**.
 
-Instead of relying on static fixed-time signal loops that waste green time on empty roads and worsen queues on congested roads, this system detects vehicles from `.mp4` traffic footage, maps them to individual road lanes, computes **Indian PCU (Passenger Car Unit)** weighted traffic density, and dynamically allocates **Red / Yellow / Green** signal durations while preventing lane starvation.
+This system analyzes vehicles in `.mp4` traffic footage, maps detections to individual road lanes, computes **Indian PCU (Passenger Car Unit)** weighted traffic density, and simulates configurable **Red / Yellow / Green** signal timing. It supports controlled fixed-time and adaptive-mode experiments; it does not demonstrate physical traffic-light control or real-world traffic-performance improvements.
 
 ---
 
@@ -20,7 +20,7 @@ Instead of relying on static fixed-time signal loops that waste green time on em
 - **Timestamp-Based Congestion Forecasting (`src/congestion_predictor.py`):**
   - Uses a three-observation median smoothing window and a least-squares trend.
   - Forecast horizons and elapsed performance values use timezone-aware timestamps, not frame counts or processing FPS.
-  - Stores predictions and the first later observed traffic in SQLite for offline comparison.
+  - Stores predictions and the first later observed traffic in SQLite for offline comparison. The default configured file is `data/logs/congestion_history.sqlite3`; `:memory:` databases do not persist across predictor instances or application sessions.
   - Forecasts are observational only and do not replace the adaptive or emergency signal controllers.
 - **Phase 4 Multi-Junction Coordination (`src/junction_coordinator.py`):**
   - Supports independent junction runtimes and an in-process timestamped communication bus.
@@ -28,6 +28,18 @@ Instead of relying on static fixed-time signal loops that waste green time on em
   - Supports ordered emergency routes that activate only at the current junction.
 - **Emergency Priority (`src/emergency_detection.py`):** Accepts validated, time-bounded externally supplied emergency status and lane information. Requests safely pass through `YELLOW` and `ALL_RED`, then recover to normal adaptive operation. The feature is disabled by default; YOLOv8n does not identify ambulances.
 - **Interactive Streamlit Dashboard (`app.py`):** Live annotated video feed, KPI cards, per-lane traffic light status board, PCU vs. vehicle bar charts, signal cycle history, `.mp4` upload support, and timestamped CSV telemetry export.
+
+### Analytics history and interpretation
+
+The dashboard distinguishes video-derived measured observations, schedule-based red-delay
+estimates, and predicted PCU. The default SQLite prediction database preserves forecasts
+and their later observation pairs across simulation runs. Latest observations, signal-cycle
+history, emergency-event history, and fixed/adaptive comparison samples are held only in
+the current Streamlit session; they reset with a new session or process. Per-run telemetry
+is also exported to CSV. Red-delay assumes uniform arrivals across a signal cycle and is
+not measured vehicle waiting time. Fixed/adaptive runs are comparable only where the same
+junction, video clip, frame, and lane were observed in both modes; other mode summaries
+come from separate runs and do not support percentage-improvement claims.
 
 ---
 
