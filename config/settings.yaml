@@ -45,7 +45,15 @@ signal:
   all_red_seconds: 1
   fixed_timer_seconds: 30        # Baseline fixed timer used for comparison mode
 
-# 6. Default Normalized Lane Polygons (0.0 to 1.0 of frame width/height)
+# 6. Externally supplied emergency corridor control (no ambulance CV model is installed)
+emergency:
+  enabled: false                 # Keep disabled until a validated provider is connected
+  junction_id: "JUNCTION-1"
+  timeout_seconds: 120            # Maximum simulated priority duration per incident
+  recovery_green_seconds: 5       # Green recovery window before normal adaptive selection
+  input_max_age_seconds: 5        # Reject stale external status updates
+
+# 7. Default Normalized Lane Polygons (0.0 to 1.0 of frame width/height)
 # Used when running a single wide-angle intersection video
 lanes:
   Lane 1 (North): [[0.05, 0.15], [0.45, 0.15], [0.45, 0.48], [0.05, 0.48]]

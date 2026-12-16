@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 import time
@@ -15,6 +15,11 @@ import pandas as pd
 
 from src.density_estimator import DensityEstimator, LaneDensity
 from src.detector import Detection, DetectionResult, VehicleDetector
+from src.emergency_detection import (
+    EmergencyEvent,
+    EmergencySignal,
+    EmergencySignalProvider,
+)
 from src.lane_counter import LaneCounter, LaneStats
 from src.signal_controller import SignalController, SignalSnapshot, draw_signal_panel
 from src.utils import draw_hud_panel, load_config, resize_frame
@@ -30,6 +35,10 @@ class FrameTrafficAnalysis:
     lane_densities: dict[str, LaneDensity]
     busiest_lane: LaneDensity | None
     signal_snapshot: SignalSnapshot | None = None
+    emergency_status: str = "DISABLED"
+    emergency_source: str = "none"
+    emergency_priority_lane: str | None = None
+    emergency_events: list[EmergencyEvent] = field(default_factory=list)
 
 
 class TrafficAnalyzer:
@@ -41,11 +50,16 @@ class TrafficAnalyzer:
         lane_counter: LaneCounter,
         density_estimator: DensityEstimator,
         signal_controller: SignalController | None = None,
+        emergency_enabled: bool = False,
+        emergency_provider: EmergencySignalProvider | None = None,
     ) -> None:
         self.detector = detector
         self.lane_counter = lane_counter
         self.density_estimator = density_estimator
         self.signal_controller = signal_controller
+        self.emergency_enabled = bool(emergency_enabled)
+        self.emergency_provider = emergency_provider
+        self.emergency_events: list[EmergencyEvent] = []
 
     @classmethod
     def from_config(
@@ -54,17 +68,21 @@ class TrafficAnalyzer:
         signal_controller: SignalController | None = None,
     ) -> TrafficAnalyzer:
         """Build a TrafficAnalyzer using settings from YAML config."""
+        cfg = load_config(config_path)
+        emergency_cfg = cfg.get("emergency", {})
         return cls(
             detector=VehicleDetector.from_config(config_path),
             lane_counter=LaneCounter.from_config(config_path),
             density_estimator=DensityEstimator.from_config(config_path),
             signal_controller=signal_controller,
+            emergency_enabled=bool(emergency_cfg.get("enabled", False)),
         )
 
     def analyze_frame(
         self,
         frame: np.ndarray,
         elapsed_seconds: float = 0.0,
+        emergency_input: EmergencySignal | None = None,
     ) -> FrameTrafficAnalysis:
         """Run detection, lane mapping, PCU density, and optional signal step."""
         detection_result = self.detector.detect(frame)
@@ -73,11 +91,77 @@ class TrafficAnalyzer:
         )
         lane_densities = self.density_estimator.estimate_all(lane_stats)
         busiest_lane = self.density_estimator.get_busiest_lane(lane_densities)
-        signal_snapshot = (
-            self.signal_controller.step(elapsed_seconds, lane_densities)
-            if self.signal_controller is not None
-            else None
-        )
+        if (
+            self.emergency_enabled
+            and emergency_input is None
+            and self.emergency_provider is not None
+        ):
+            emergency_input = self.emergency_provider.get_signal()
+
+        emergency_status = "DISABLED"
+        emergency_source = "none"
+        emergency_priority_lane: str | None = None
+        new_emergency_events: list[EmergencyEvent] = []
+        if self.signal_controller is not None:
+            if self.emergency_enabled:
+                signal_snapshot = self.signal_controller.step(
+                    elapsed_seconds, lane_densities, emergency_input=emergency_input
+                )
+                emergency_status = signal_snapshot.emergency_status
+                emergency_priority_lane = signal_snapshot.emergency_lane
+                emergency_source = signal_snapshot.emergency_source
+                if isinstance(emergency_input, EmergencySignal):
+                    emergency_source = emergency_input.source
+                    if emergency_input.active and emergency_input.source == "demo":
+                        emergency_status = (
+                            "DEMO ONLY"
+                            if signal_snapshot.emergency_status == "ACTIVE"
+                            else "DEMO INPUT REJECTED"
+                        )
+                elif emergency_input is None and self.emergency_provider is None:
+                    emergency_status = (
+                        "INPUT LOST — RECOVERING"
+                        if signal_snapshot.emergency_status == "RECOVERING"
+                        else "EXTERNAL INPUT NOT CONNECTED"
+                    )
+            else:
+                signal_snapshot = self.signal_controller.step(
+                    elapsed_seconds, lane_densities
+                )
+                if emergency_input is not None:
+                    source = (
+                        emergency_input.source
+                        if isinstance(emergency_input, EmergencySignal)
+                        else "unknown"
+                    )
+                    lane = (
+                        emergency_input.lane_name
+                        if isinstance(emergency_input, EmergencySignal)
+                        else None
+                    )
+                    self.signal_controller.record_rejected_emergency(
+                        "DISABLED",
+                        "input_ignored_emergency_priority_disabled",
+                        lane,
+                        source,
+                    )
+            new_emergency_events = self.signal_controller.drain_emergency_events()
+            self.emergency_events.extend(new_emergency_events)
+            if any(event.status == "LOST" for event in new_emergency_events):
+                emergency_status = "INPUT LOST — RECOVERING"
+            elif any(
+                event.status in ("INVALID", "EXPIRED", "REJECTED")
+                for event in new_emergency_events
+            ):
+                emergency_status = "INPUT REJECTED"
+            elif (
+                signal_snapshot.emergency_status != "RECOVERING"
+                and any(event.status == "TIMED_OUT" for event in new_emergency_events)
+            ):
+                emergency_status = "TIMED OUT"
+        else:
+            signal_snapshot = None
+
         return FrameTrafficAnalysis(
             detection_result=detection_result,
             lane_stats=lane_stats,
@@ -85,6 +169,10 @@ class TrafficAnalyzer:
             lane_densities=lane_densities,
             busiest_lane=busiest_lane,
             signal_snapshot=signal_snapshot,
+            emergency_status=emergency_status,
+            emergency_source=emergency_source,
+            emergency_priority_lane=emergency_priority_lane,
+            emergency_events=new_emergency_events,
         )
 
     def annotate_frame(

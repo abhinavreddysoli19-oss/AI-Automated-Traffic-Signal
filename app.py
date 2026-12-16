@@ -1,6 +1,7 @@
 """Stage 5: Integrated Streamlit Dashboard for the AI Traffic Signal System."""
 from __future__ import annotations
 
+import json
 import tempfile
 from pathlib import Path
 
@@ -71,6 +72,7 @@ def _init_session_state() -> None:
         "last_analysis": None,
         "telemetry_records": [],
         "cycle_history": [],
+        "emergency_event_records": [],
         "saved_log_path": None,
         "uploaded_temp_path": None,
         "uploaded_file_name": None,
@@ -146,6 +148,45 @@ def _render_signal_board(container: object, snap: SignalSnapshot | None) -> None
             st.markdown(f"**{lane_name}** — {badge}  \n`{detail}`")
 
 
+def _render_emergency_status(container: object, analysis: FrameTrafficAnalysis) -> None:
+    """Show emergency input provenance without implying visual ambulance detection."""
+    lane_text = (
+        f" Priority lane: **{analysis.emergency_priority_lane}**."
+        if analysis.emergency_priority_lane
+        else ""
+    )
+    if analysis.emergency_status == "DISABLED":
+        container.info("Emergency priority is disabled. No ambulance detection is performed.")
+    elif analysis.emergency_status == "EXTERNAL INPUT NOT CONNECTED":
+        container.info(
+            "External emergency input is not connected. No ambulance detection is performed."
+        )
+    elif analysis.emergency_status == "DEMO ONLY":
+        container.warning(f"Demonstration-only emergency input.{lane_text}")
+    elif analysis.emergency_status == "DEMO INPUT REJECTED":
+        container.warning("Demonstration-only input was rejected; no priority was granted.")
+    elif analysis.emergency_status == "INPUT REJECTED":
+        container.warning("Emergency input was rejected; no new priority was granted.")
+    elif analysis.emergency_status == "TIMED OUT":
+        container.warning("Emergency priority timed out; safe signal recovery is in progress.")
+    elif analysis.emergency_status == "RECOVERING":
+        container.warning(f"Emergency input cleared or lost; safe signal recovery is in progress.{lane_text}")
+    elif analysis.emergency_status == "INPUT LOST — RECOVERING":
+        container.warning(f"External input lost; safe signal recovery is in progress.{lane_text}")
+    elif analysis.emergency_status == "ACTIVE":
+        container.success(f"Externally supplied emergency status active.{lane_text}")
+    else:
+        container.caption("No active emergency input.")
+
+
+def _render_emergency_events(container: object, records: list[dict[str, object]]) -> None:
+    """Display timestamped emergency records for the current simulation."""
+    if records:
+        container.dataframe(pd.DataFrame(records), width="stretch", hide_index=True)
+    else:
+        container.caption("No emergency events recorded.")
+
+
 def _build_analyzer_from_sidebar(
     cfg: dict[str, object],
     confidence: float,
@@ -154,6 +195,7 @@ def _build_analyzer_from_sidebar(
     min_green: int,
     max_green: int,
     seconds_per_pcu: float,
+    emergency_cfg: dict[str, object],
 ) -> TrafficAnalyzer:
     """Wire Stage 2 detector, Stage 3 lane/density, and Stage 4 signal controller."""
     det_cfg = cfg.get("detector", {})
@@ -186,12 +228,17 @@ def _build_analyzer_from_sidebar(
         all_red_seconds=sig_cfg.get("all_red_seconds", 1),
         fixed_timer_seconds=sig_cfg.get("fixed_timer_seconds", 30),
         mode=signal_mode,
+        emergency_timeout_seconds=emergency_cfg.get("timeout_seconds", 120),
+        emergency_recovery_seconds=emergency_cfg.get("recovery_green_seconds", 5),
+        emergency_input_max_age_seconds=emergency_cfg.get("input_max_age_seconds", 5),
+        junction_id=str(emergency_cfg.get("junction_id", "JUNCTION-1")),
     )
     return TrafficAnalyzer(
         detector=detector,
         lane_counter=lane_counter,
         density_estimator=density_estimator,
         signal_controller=signal_controller,
+        emergency_enabled=bool(emergency_cfg.get("enabled", False)),
     )
 
 
@@ -208,11 +255,13 @@ def main() -> None:
     video_cfg = cfg.get("video", {})
     det_cfg = cfg.get("detector", {})
     sig_cfg = cfg.get("signal", {})
+    emergency_cfg = cfg.get("emergency", {})
 
     st.title("🚦 AI Automated Traffic Signal Management System")
     st.caption(
         "Real-time YOLOv8n vehicle detection, Indian PCU lane density estimation, "
-        "and adaptive traffic signal control."
+        "and adaptive traffic signal control. Ambulance priority requires an external "
+        "validated input; YOLOv8n does not detect ambulances."
     )
 
     # ---- Sidebar Configuration ----
@@ -331,6 +380,7 @@ def main() -> None:
         st.session_state.running = True
         st.session_state.telemetry_records = []
         st.session_state.cycle_history = []
+        st.session_state.emergency_event_records = []
         st.session_state.saved_log_path = None
 
     # ---- Placeholders for Live Updates ----
@@ -344,6 +394,8 @@ def main() -> None:
     with right_col:
         st.subheader("Traffic Signal Status")
         signal_slot = st.empty()
+        st.subheader("Emergency Corridor")
+        emergency_status_slot = st.empty()
         st.subheader("Lane-Wise Density Breakdown")
         table_slot = st.empty()
 
@@ -355,6 +407,8 @@ def main() -> None:
     with chart_col2:
         st.subheader("Signal Phase History & Telemetry")
         history_slot = st.empty()
+        st.subheader("Emergency Event Log")
+        emergency_events_slot = st.empty()
 
     # ---- Live Execution Loop ----
     if st.session_state.running and selected_video_path is not None:
@@ -366,6 +420,7 @@ def main() -> None:
             min_green=min_green,
             max_green=max_green,
             seconds_per_pcu=seconds_per_pcu,
+            emergency_cfg=emergency_cfg,
         )
         resize_width = int(video_cfg.get("resize_width", 960))
         effective_max_frames = int(max_frames_limit) if max_frames_limit > 0 else None
@@ -410,7 +465,19 @@ def main() -> None:
             for lane_name, density in analysis.lane_densities.items():
                 telemetry_row[f"{lane_name}_pcu"] = density.pcu_score
                 telemetry_row[f"{lane_name}_veh"] = density.vehicle_count
+            telemetry_row["emergency_status"] = analysis.emergency_status
+            telemetry_row["emergency_source"] = analysis.emergency_source
+            telemetry_row["emergency_priority_lane"] = analysis.emergency_priority_lane
+            telemetry_row["emergency_signal_actions"] = " | ".join(
+                event.signal_action for event in (analysis.emergency_events or [])
+            )
+            telemetry_row["emergency_events"] = json.dumps(
+                [event.to_record() for event in (analysis.emergency_events or [])]
+            )
             st.session_state.telemetry_records.append(telemetry_row)
+            st.session_state.emergency_event_records.extend(
+                event.to_record() for event in (analysis.emergency_events or [])
+            )
 
             # Update UI placeholders
             _render_kpis(kpi_slots, analysis)
@@ -420,6 +487,10 @@ def main() -> None:
                 width="stretch",
             )
             _render_signal_board(signal_slot, snap)
+            _render_emergency_status(emergency_status_slot, analysis)
+            _render_emergency_events(
+                emergency_events_slot, st.session_state.emergency_event_records
+            )
 
             lane_rows = build_lane_table_rows(analysis)
             lane_df = pd.DataFrame(lane_rows)
@@ -449,6 +520,10 @@ def main() -> None:
         _render_kpis(kpi_slots, analysis)
         video_slot.image(st.session_state.last_frame_rgb, width="stretch")
         _render_signal_board(signal_slot, analysis.signal_snapshot)
+        _render_emergency_status(emergency_status_slot, analysis)
+        _render_emergency_events(
+            emergency_events_slot, st.session_state.emergency_event_records
+        )
 
         lane_df = pd.DataFrame(build_lane_table_rows(analysis))
         table_slot.dataframe(lane_df, width="stretch", hide_index=True)

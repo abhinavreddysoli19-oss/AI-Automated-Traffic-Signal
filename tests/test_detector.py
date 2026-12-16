@@ -32,6 +32,7 @@ def _make_mock_yolo_result(boxes_data: list[tuple[list[float], int, float]]) -> 
 def test_detector_filters_and_counts_vehicles(tmp_path: Path) -> None:
     """Detector should map COCO vehicle IDs, compute bottom_center, and count by class."""
     model_file = tmp_path / "yolov8n.pt"
+    model_file.write_bytes(b"test weights")
     with patch("src.detector.YOLO") as mock_yolo_cls:
         mock_model = mock_yolo_cls.return_value
         mock_model.predict.return_value = [
@@ -54,10 +55,72 @@ def test_detector_filters_and_counts_vehicles(tmp_path: Path) -> None:
         assert result.detections[0].bottom_center == (60, 120)
 
 
-def test_annotate_frame_draws_without_mutating_input() -> None:
+def test_missing_yolov8n_weights_are_downloaded_once(tmp_path: Path) -> None:
+    """Missing default weights should be acquired once and then loaded."""
+    model_file = tmp_path / "yolov8n.pt"
+
+    def download_weights(path: str) -> str:
+        Path(path).write_bytes(b"test weights")
+        return path
+
+    with (
+        patch("src.detector.attempt_download_asset", side_effect=download_weights) as download,
+        patch("src.detector.YOLO") as mock_yolo_cls,
+    ):
+        detector = VehicleDetector(model_path=model_file)
+        VehicleDetector(model_path=model_file)
+
+    download.assert_called_once_with(str(model_file))
+    mock_yolo_cls.assert_any_call(str(model_file))
+    assert detector.model_path == model_file
+
+
+def test_missing_yolov8n_weights_report_download_failure(tmp_path: Path) -> None:
+    """A failed weight download should explain how to recover."""
+    model_file = tmp_path / "yolov8n.pt"
+    with (
+        patch("src.detector.attempt_download_asset", side_effect=ConnectionError("offline")),
+        patch("src.detector.YOLO") as mock_yolo_cls,
+    ):
+        with pytest.raises(RuntimeError, match="Unable to download YOLOv8n weights"):
+            VehicleDetector(model_path=model_file)
+
+    mock_yolo_cls.assert_not_called()
+
+
+def test_existing_weights_skip_download(tmp_path: Path) -> None:
+    """A locally available weights file should be reused without downloading."""
+    model_file = tmp_path / "custom.pt"
+    model_file.write_bytes(b"test weights")
+
+    with (
+        patch("src.detector.attempt_download_asset") as download,
+        patch("src.detector.YOLO"),
+    ):
+        VehicleDetector(model_path=model_file)
+
+    download.assert_not_called()
+
+
+def test_missing_custom_weights_raise_actionable_error(tmp_path: Path) -> None:
+    """Missing non-default weights should fail clearly without trying a download."""
+    model_file = tmp_path / "custom.pt"
+
+    with (
+        patch("src.detector.attempt_download_asset") as download,
+        pytest.raises(FileNotFoundError, match="YOLO model weights not found"),
+    ):
+        VehicleDetector(model_path=model_file)
+
+    download.assert_not_called()
+
+
+def test_annotate_frame_draws_without_mutating_input(tmp_path: Path) -> None:
     """annotate_frame should return an annotated copy leaving input untouched."""
+    model_file = tmp_path / "yolov8n.pt"
+    model_file.write_bytes(b"test weights")
     with patch("src.detector.YOLO"):
-        detector = VehicleDetector(model_path="models/yolov8n.pt")
+        detector = VehicleDetector(model_path=model_file)
 
     frame = np.zeros((200, 320, 3), dtype=np.uint8)
     result = DetectionResult(
@@ -95,11 +158,13 @@ def test_process_video_reads_and_writes_mp4(tmp_path: Path) -> None:
         writer.write(np.zeros((240, 320, 3), dtype=np.uint8))
     writer.release()
 
+    model_file = tmp_path / "yolov8n.pt"
+    model_file.write_bytes(b"test weights")
     with patch("src.detector.YOLO") as mock_yolo_cls:
         mock_yolo_cls.return_value.predict.return_value = [
             _make_mock_yolo_result([([20, 30, 100, 110], 2, 0.90)])
         ]
-        detector = VehicleDetector(model_path=tmp_path / "yolov8n.pt")
+        detector = VehicleDetector(model_path=model_file)
         summary = process_video(
             video_path=input_video,
             detector=detector,
@@ -129,9 +194,11 @@ def test_process_video_respects_max_frames(tmp_path: Path) -> None:
         writer.write(np.zeros((240, 320, 3), dtype=np.uint8))
     writer.release()
 
+    model_file = tmp_path / "yolov8n.pt"
+    model_file.write_bytes(b"test weights")
     with patch("src.detector.YOLO") as mock_yolo_cls:
         mock_yolo_cls.return_value.predict.return_value = [_make_mock_yolo_result([])]
-        detector = VehicleDetector(model_path=tmp_path / "yolov8n.pt")
+        detector = VehicleDetector(model_path=model_file)
         summary = process_video(
             video_path=input_video,
             detector=detector,
@@ -144,9 +211,11 @@ def test_process_video_respects_max_frames(tmp_path: Path) -> None:
     assert summary["frames_processed"] == 3
 
 
-def test_process_video_missing_file_raises() -> None:
+def test_process_video_missing_file_raises(tmp_path: Path) -> None:
     """Missing input video should raise a clear FileNotFoundError."""
+    model_file = tmp_path / "yolov8n.pt"
+    model_file.write_bytes(b"test weights")
     with patch("src.detector.YOLO"):
-        detector = VehicleDetector(model_path="models/yolov8n.pt")
+        detector = VehicleDetector(model_path=model_file)
     with pytest.raises(FileNotFoundError):
         process_video("nonexistent_traffic.mp4", detector=detector, display=False)

@@ -10,6 +10,7 @@ from typing import Iterable
 import cv2
 import numpy as np
 from ultralytics import YOLO
+from ultralytics.utils.downloads import attempt_download_asset
 
 from src.utils import draw_hud_panel, get_vehicle_color, load_config, resize_frame
 
@@ -63,7 +64,37 @@ class VehicleDetector:
             if target_classes is not None
             else dict(DEFAULT_TARGET_CLASSES)
         )
-        self.model = YOLO(str(self.model_path))
+
+        if not self.model_path.is_file():
+            if self.model_path.name != "yolov8n.pt":
+                raise FileNotFoundError(
+                    f"YOLO model weights not found: {self.model_path}. "
+                    "Provide the configured weights file or set detector.model_path "
+                    "to yolov8n.pt."
+                )
+            try:
+                downloaded_path = Path(attempt_download_asset(str(self.model_path)))
+            except (ConnectionError, OSError, RuntimeError) as exc:
+                raise RuntimeError(
+                    f"Unable to download YOLOv8n weights to '{self.model_path}'. "
+                    "Check your network connection, or place a valid yolov8n.pt file "
+                    "at that path."
+                ) from exc
+
+            if not downloaded_path.is_file() or downloaded_path.stat().st_size == 0:
+                raise RuntimeError(
+                    f"YOLOv8n weight acquisition did not produce a valid file at "
+                    f"'{downloaded_path}'. Check the download and try again."
+                )
+            self.model_path = downloaded_path
+
+        try:
+            self.model = YOLO(str(self.model_path))
+        except (FileNotFoundError, OSError, RuntimeError) as exc:
+            raise RuntimeError(
+                f"Unable to load YOLO model weights from '{self.model_path}'. "
+                "Verify that the file is a valid Ultralytics model."
+            ) from exc
 
     @classmethod
     def from_config(cls, config_path: str | Path = "config/settings.yaml") -> VehicleDetector:

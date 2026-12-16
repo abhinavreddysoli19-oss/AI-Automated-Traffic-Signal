@@ -17,6 +17,7 @@ Instead of relying on static fixed-time signal loops that waste green time on em
   - Enforces `YELLOW` (`3s`) and `ALL_RED` (`1s`) safety clearance phases.
   - Prevents starvation (`max_skipped_cycles`) so low-volume lanes always receive a turn.
   - Includes a **Fixed Timer** baseline mode for direct comparison.
+- **Emergency Priority (`src/emergency_detection.py`):** Accepts validated, time-bounded externally supplied emergency status and lane information. Requests safely pass through `YELLOW` and `ALL_RED`, then recover to normal adaptive operation. The feature is disabled by default; YOLOv8n does not identify ambulances.
 - **Interactive Streamlit Dashboard (`app.py`):** Live annotated video feed, KPI cards, per-lane traffic light status board, PCU vs. vehicle bar charts, signal cycle history, `.mp4` upload support, and timestamped CSV telemetry export.
 
 ---
@@ -42,6 +43,9 @@ Indian PCU Density Estimator (src/density_estimator.py)
 Adaptive Signal Controller (src/signal_controller.py)
    │  └─ highest demand + min/max green bounds + anti-starvation
    ▼
+External Emergency Status (optional; disabled by default)
+   │  └─ validated lane/status input; safe yellow/all-red priority and recovery
+   ▼
 Streamlit Live Dashboard & CSV Telemetry (app.py, src/traffic_analyzer.py)
 ```
 
@@ -61,11 +65,12 @@ AUTOMATED AI TRAFFIC SIGNAL/
 │   ├── FINAL_REPORT.md           # Complete Stage 1-6 technical & test report
 │   └── screenshots/              # Pipeline output screenshots
 ├── models/
-│   └── yolov8n.pt                # YOLOv8 Nano weights
+│   └── yolov8n.pt                # Downloaded on first run if not present
 ├── src/
 │   ├── __init__.py
 │   ├── utils.py                  # Config loading, resizing, color & HUD helpers
 │   ├── detector.py               # Stage 2: YOLOv8n vehicle detection
+│   ├── emergency_detection.py    # External emergency status and event types
 │   ├── lane_counter.py           # Stage 3: Lane polygon mapping & overlays
 │   ├── density_estimator.py      # Stage 3: Indian PCU density classification
 │   ├── signal_controller.py      # Stage 4: Adaptive signal state machine
@@ -94,6 +99,28 @@ python -m venv .venv
 ```powershell
 pip install -r requirements.txt
 ```
+
+The first application run downloads the configured `yolov8n.pt` weights into
+`models/` when they are not already present. The weights are reused on later
+runs; the initial download requires network access. For offline use, place a
+valid Ultralytics YOLOv8n weights file at `models/yolov8n.pt` before starting
+the application. A missing custom weights path is reported with an actionable
+error instead of silently substituting another model.
+
+### Emergency Priority Input
+
+Emergency priority is disabled by default (`emergency.enabled: false`). The
+included YOLOv8n COCO model has no ambulance class and does not infer ambulance
+identity from vehicle color. To enable the corridor, connect a validated
+external provider implementing `EmergencySignalProvider.get_signal()` and
+return a current `EmergencySignal` with an explicit lane, source, and
+timezone-aware timestamp. Providers must return the current status on each
+frame; returning `None` or an inactive signal clears the request safely.
+Inputs are freshness-checked, repeated lane requests do not restart clearance,
+and priority timeout/recovery still use yellow and all-red phases. A `demo`
+source is always labeled demonstration-only and is not real detection. The
+dashboard and telemetry record emergency status, source, lane, timestamps,
+junction ID, and signal actions.
 
 ### 3. Launch the Integrated Streamlit Dashboard
 ```powershell
@@ -151,7 +178,7 @@ Measured on CPU (`torch 2.15.0+cpu`, `OpenCV 5.1.0`, `Ultralytics 8.4.218`) at `
 
 ## ⚠️ Known Limitations & Future Roadmap
 
-1. **Pre-trained COCO Model (`yolov8n.pt`):** Does not include a dedicated **auto-rickshaw / tempo / e-rickshaw** class; fine-tuning on an annotated Indian traffic dataset is recommended for production Indian intersections.
+1. **Pre-trained COCO Model (`yolov8n.pt`):** Does not include a dedicated ambulance or **auto-rickshaw / tempo / e-rickshaw** class. Ambulance priority therefore requires a separately validated external signal; no visual ambulance detection is claimed or enabled.
 2. **Pre-recorded `.mp4` Input Only:** Live webcam and RTSP CCTV stream ingestion are left for post-MVP deployment.
 3. **Frame-Level Queue Counting:** Uses per-frame spatial counts in lane polygons rather than cross-frame ByteTrack/DeepSORT ID tracking.
 4. **No Ground-Truth Dataset Labels:** True precision, recall, and mAP require a labeled Indian intersection validation set.
