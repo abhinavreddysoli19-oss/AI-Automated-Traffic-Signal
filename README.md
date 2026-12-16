@@ -17,6 +17,11 @@ Instead of relying on static fixed-time signal loops that waste green time on em
   - Enforces `YELLOW` (`3s`) and `ALL_RED` (`1s`) safety clearance phases.
   - Prevents starvation (`max_skipped_cycles`) so low-volume lanes always receive a turn.
   - Includes a **Fixed Timer** baseline mode for direct comparison.
+- **Timestamp-Based Congestion Forecasting (`src/congestion_predictor.py`):**
+  - Uses a three-observation median smoothing window and a least-squares trend.
+  - Forecast horizons and elapsed performance values use timezone-aware timestamps, not frame counts or processing FPS.
+  - Stores predictions and the first later observed traffic in SQLite for offline comparison.
+  - Forecasts are observational only and do not replace the adaptive or emergency signal controllers.
 - **Emergency Priority (`src/emergency_detection.py`):** Accepts validated, time-bounded externally supplied emergency status and lane information. Requests safely pass through `YELLOW` and `ALL_RED`, then recover to normal adaptive operation. The feature is disabled by default; YOLOv8n does not identify ambulances.
 - **Interactive Streamlit Dashboard (`app.py`):** Live annotated video feed, KPI cards, per-lane traffic light status board, PCU vs. vehicle bar charts, signal cycle history, `.mp4` upload support, and timestamped CSV telemetry export.
 
@@ -39,6 +44,9 @@ Lane Polygon Counter (src/lane_counter.py)
    ▼
 Indian PCU Density Estimator (src/density_estimator.py)
    │  └─ PCU load score + Low / Moderate / High / Severe tier
+   ▼
+Timestamped Congestion Forecaster (src/congestion_predictor.py)
+   │  └─ median smoothing + 5-minute linear trend; stored for later comparison
    ▼
 Adaptive Signal Controller (src/signal_controller.py)
    │  └─ highest demand + min/max green bounds + anti-starvation

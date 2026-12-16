@@ -53,6 +53,17 @@ emergency:
   recovery_green_seconds: 5       # Green recovery window before normal adaptive selection
   input_max_age_seconds: 5        # Reject stale external status updates
 
+# 7. Timestamp-based congestion forecasting (does not alter adaptive signal selection)
+prediction:
+  enabled: true
+  junction_id: "JUNCTION-1"
+  history_window_seconds: 1800
+  forecast_horizon_seconds: 300
+  minimum_observations: 3
+  smoothing_window_observations: 3
+  prediction_interval_seconds: 30
+  database_path: ":memory:"
+
 # 7. Default Normalized Lane Polygons (0.0 to 1.0 of frame width/height)
 # Used when running a single wide-angle intersection video
 lanes:

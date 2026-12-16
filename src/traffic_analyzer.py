@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import time
 from typing import Iterator
@@ -21,6 +21,11 @@ from src.emergency_detection import (
     EmergencySignalProvider,
 )
 from src.lane_counter import LaneCounter, LaneStats
+from src.congestion_predictor import (
+    CongestionPredictor,
+    ForecastEvaluation,
+    LaneForecast,
+)
 from src.signal_controller import SignalController, SignalSnapshot, draw_signal_panel
 from src.utils import draw_hud_panel, load_config, resize_frame
 
@@ -39,6 +44,8 @@ class FrameTrafficAnalysis:
     emergency_source: str = "none"
     emergency_priority_lane: str | None = None
     emergency_events: list[EmergencyEvent] = field(default_factory=list)
+    lane_forecasts: dict[str, LaneForecast] = field(default_factory=dict)
+    forecast_evaluations: list[ForecastEvaluation] = field(default_factory=list)
 
 
 class TrafficAnalyzer:
@@ -52,6 +59,8 @@ class TrafficAnalyzer:
         signal_controller: SignalController | None = None,
         emergency_enabled: bool = False,
         emergency_provider: EmergencySignalProvider | None = None,
+        congestion_predictor: CongestionPredictor | None = None,
+        predictor: CongestionPredictor | None = None,
     ) -> None:
         self.detector = detector
         self.lane_counter = lane_counter
@@ -59,6 +68,7 @@ class TrafficAnalyzer:
         self.signal_controller = signal_controller
         self.emergency_enabled = bool(emergency_enabled)
         self.emergency_provider = emergency_provider
+        self.congestion_predictor = congestion_predictor or predictor
         self.emergency_events: list[EmergencyEvent] = []
 
     @classmethod
@@ -70,12 +80,27 @@ class TrafficAnalyzer:
         """Build a TrafficAnalyzer using settings from YAML config."""
         cfg = load_config(config_path)
         emergency_cfg = cfg.get("emergency", {})
+        prediction_cfg = cfg.get("prediction", {})
+        density_estimator = DensityEstimator.from_config(config_path)
+        congestion_predictor = None
+        if bool(prediction_cfg.get("enabled", True)):
+            congestion_predictor = CongestionPredictor(
+                density_estimator=density_estimator,
+                junction_id=str(prediction_cfg.get("junction_id", emergency_cfg.get("junction_id", "JUNCTION-1"))),
+                history_window_seconds=float(prediction_cfg.get("history_window_seconds", 1800)),
+                forecast_horizon_seconds=float(prediction_cfg.get("forecast_horizon_seconds", 300)),
+                minimum_observations=int(prediction_cfg.get("minimum_observations", 3)),
+                smoothing_window_observations=int(prediction_cfg.get("smoothing_window_observations", 3)),
+                prediction_interval_seconds=float(prediction_cfg.get("prediction_interval_seconds", 30)),
+                database_path=str(prediction_cfg.get("database_path", ":memory:")),
+            )
         return cls(
             detector=VehicleDetector.from_config(config_path),
             lane_counter=LaneCounter.from_config(config_path),
-            density_estimator=DensityEstimator.from_config(config_path),
+            density_estimator=density_estimator,
             signal_controller=signal_controller,
             emergency_enabled=bool(emergency_cfg.get("enabled", False)),
+            congestion_predictor=congestion_predictor,
         )
 
     def analyze_frame(
@@ -83,6 +108,7 @@ class TrafficAnalyzer:
         frame: np.ndarray,
         elapsed_seconds: float = 0.0,
         emergency_input: EmergencySignal | None = None,
+        observed_at: datetime | None = None,
     ) -> FrameTrafficAnalysis:
         """Run detection, lane mapping, PCU density, and optional signal step."""
         detection_result = self.detector.detect(frame)
@@ -91,6 +117,13 @@ class TrafficAnalyzer:
         )
         lane_densities = self.density_estimator.estimate_all(lane_stats)
         busiest_lane = self.density_estimator.get_busiest_lane(lane_densities)
+        lane_forecasts: dict[str, LaneForecast] = {}
+        forecast_evaluations: list[ForecastEvaluation] = []
+        if self.congestion_predictor is not None:
+            lane_forecasts, forecast_evaluations = self.congestion_predictor.observe_and_predict(
+                lane_densities,
+                observed_at or datetime.now(timezone.utc),
+            )
         if (
             self.emergency_enabled
             and emergency_input is None
@@ -173,6 +206,8 @@ class TrafficAnalyzer:
             emergency_source=emergency_source,
             emergency_priority_lane=emergency_priority_lane,
             emergency_events=new_emergency_events,
+            lane_forecasts=lane_forecasts,
+            forecast_evaluations=forecast_evaluations,
         )
 
     def annotate_frame(
@@ -237,6 +272,7 @@ def build_lane_table_rows(analysis: FrameTrafficAnalysis) -> list[dict[str, obje
         signal_state = snap.lane_states.get(lane_name, "N/A") if snap else "N/A"
         wait_turns = snap.skipped_cycles.get(lane_name, 0) if snap else 0
         counts = density.counts_by_class
+        forecast = analysis.lane_forecasts.get(lane_name)
         rows.append(
             {
                 "Lane": lane_name,
@@ -249,6 +285,12 @@ def build_lane_table_rows(analysis: FrameTrafficAnalysis) -> list[dict[str, obje
                 "PCU Load": density.pcu_score,
                 "Density": density.density_level,
                 "Wait Turns": wait_turns,
+                "Predicted PCU": forecast.predicted_pcu if forecast else None,
+                "Predicted Density": (
+                    forecast.predicted_density_level if forecast else None
+                ),
+                "Forecast Status": forecast.status if forecast else "disabled",
+                "Forecast Horizon (s)": forecast.horizon_seconds if forecast else None,
             }
         )
     return rows
@@ -311,7 +353,11 @@ def stream_video_analysis(
 
             t_start = time.perf_counter()
             resized = resize_frame(frame, resize_width)
-            analysis = analyzer.analyze_frame(resized, elapsed_seconds=step_seconds)
+            analysis = analyzer.analyze_frame(
+                resized,
+                elapsed_seconds=step_seconds,
+                observed_at=datetime.now(timezone.utc),
+            )
             annotated = analyzer.annotate_frame(resized, analysis, frame_index=frames_read)
             elapsed = max(1e-6, time.perf_counter() - t_start)
             yield VideoFrameEvent(

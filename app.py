@@ -11,6 +11,7 @@ import streamlit as st
 
 from src.density_estimator import DensityEstimator
 from src.detector import VehicleDetector
+from src.congestion_predictor import CongestionPredictor
 from src.lane_counter import LaneCounter
 from src.signal_controller import SignalController, SignalSnapshot
 from src.traffic_analyzer import (
@@ -73,6 +74,7 @@ def _init_session_state() -> None:
         "telemetry_records": [],
         "cycle_history": [],
         "emergency_event_records": [],
+        "forecast_evaluation_records": [],
         "saved_log_path": None,
         "uploaded_temp_path": None,
         "uploaded_file_name": None,
@@ -233,12 +235,26 @@ def _build_analyzer_from_sidebar(
         emergency_input_max_age_seconds=emergency_cfg.get("input_max_age_seconds", 5),
         junction_id=str(emergency_cfg.get("junction_id", "JUNCTION-1")),
     )
+    prediction_cfg = cfg.get("prediction", {})
+    congestion_predictor = None
+    if bool(prediction_cfg.get("enabled", True)):
+        congestion_predictor = CongestionPredictor(
+            density_estimator=density_estimator,
+            junction_id=str(prediction_cfg.get("junction_id", emergency_cfg.get("junction_id", "JUNCTION-1"))),
+            history_window_seconds=float(prediction_cfg.get("history_window_seconds", 1800)),
+            forecast_horizon_seconds=float(prediction_cfg.get("forecast_horizon_seconds", 300)),
+            minimum_observations=int(prediction_cfg.get("minimum_observations", 3)),
+            smoothing_window_observations=int(prediction_cfg.get("smoothing_window_observations", 3)),
+            prediction_interval_seconds=float(prediction_cfg.get("prediction_interval_seconds", 30)),
+            database_path=str(prediction_cfg.get("database_path", ":memory:")),
+        )
     return TrafficAnalyzer(
         detector=detector,
         lane_counter=lane_counter,
         density_estimator=density_estimator,
         signal_controller=signal_controller,
         emergency_enabled=bool(emergency_cfg.get("enabled", False)),
+        congestion_predictor=congestion_predictor,
     )
 
 
@@ -477,6 +493,13 @@ def main() -> None:
             st.session_state.telemetry_records.append(telemetry_row)
             st.session_state.emergency_event_records.extend(
                 event.to_record() for event in (analysis.emergency_events or [])
+            )
+            for lane_name, forecast in analysis.lane_forecasts.items():
+                telemetry_row[f"{lane_name}_forecast_status"] = forecast.status
+                telemetry_row[f"{lane_name}_predicted_pcu"] = forecast.predicted_pcu
+                telemetry_row[f"{lane_name}_forecast_horizon_s"] = forecast.horizon_seconds
+            st.session_state.forecast_evaluation_records.extend(
+                evaluation.to_record() for evaluation in analysis.forecast_evaluations
             )
 
             # Update UI placeholders
