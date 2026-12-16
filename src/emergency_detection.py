@@ -18,6 +18,9 @@ class EmergencySignal:
     lane_name: str | None = None
     source: EmergencySource = "external"
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    route_id: str | None = None
+    route_junction_ids: tuple[str, ...] = ()
+    route_lane_names: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.active) is not bool:
@@ -32,6 +35,13 @@ class EmergencySignal:
             raise ValueError("An active EmergencySignal must include a lane_name.")
         if self.lane_name is not None and not isinstance(self.lane_name, str):
             raise ValueError("EmergencySignal.lane_name must be a string or None.")
+        if self.route_id is not None:
+            if not isinstance(self.route_id, str) or not self.route_id.strip():
+                raise ValueError("EmergencySignal.route_id must be non-empty.")
+            if len(self.route_junction_ids) != len(self.route_lane_names):
+                raise ValueError(
+                    "Emergency route junction IDs and lane names must have equal length."
+                )
 
 
 @dataclass(frozen=True)

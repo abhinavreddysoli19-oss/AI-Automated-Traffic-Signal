@@ -198,8 +198,17 @@ def _build_analyzer_from_sidebar(
     max_green: int,
     seconds_per_pcu: float,
     emergency_cfg: dict[str, object],
+    junction_id: str | None = None,
 ) -> TrafficAnalyzer:
     """Wire Stage 2 detector, Stage 3 lane/density, and Stage 4 signal controller."""
+    selected_junction_cfg: dict[str, object] = cfg
+    if junction_id is not None:
+        junctions = cfg.get("junctions")
+        if isinstance(junctions, dict) and junction_id in junctions:
+            selected_junction_cfg = dict(junctions[junction_id])
+            selected_junction_cfg["pcu_weights"] = cfg.get("pcu_weights")
+            selected_junction_cfg["density_thresholds"] = cfg.get("density_thresholds")
+
     det_cfg = cfg.get("detector", {})
     raw_targets = det_cfg.get("target_classes", {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"})
     target_tuple = tuple((int(k), str(v)) for k, v in raw_targets.items())
@@ -212,14 +221,27 @@ def _build_analyzer_from_sidebar(
         imgsz=int(imgsz),
     )
     lane_counter = LaneCounter(
-        lanes=cfg.get("lanes", {}),
+        lanes=(
+            selected_junction_cfg.get("lanes", cfg.get("lanes", {}))
+            if isinstance(selected_junction_cfg, dict)
+            else cfg.get("lanes", {})
+        ),
         vehicle_classes=[str(v) for _, v in target_tuple],
     )
     density_estimator = DensityEstimator(
         pcu_weights=cfg.get("pcu_weights"),
         thresholds=cfg.get("density_thresholds"),
     )
-    sig_cfg = cfg.get("signal", {})
+    sig_cfg = (
+        selected_junction_cfg.get("signal", cfg.get("signal", {}))
+        if isinstance(selected_junction_cfg, dict)
+        else cfg.get("signal", {})
+    )
+    emergency_cfg = (
+        selected_junction_cfg.get("emergency", emergency_cfg)
+        if isinstance(selected_junction_cfg, dict)
+        else emergency_cfg
+    )
     signal_controller = SignalController(
         lane_names=list(lane_counter.lanes.keys()),
         min_green_seconds=min_green,
@@ -233,9 +255,16 @@ def _build_analyzer_from_sidebar(
         emergency_timeout_seconds=emergency_cfg.get("timeout_seconds", 120),
         emergency_recovery_seconds=emergency_cfg.get("recovery_green_seconds", 5),
         emergency_input_max_age_seconds=emergency_cfg.get("input_max_age_seconds", 5),
-        junction_id=str(emergency_cfg.get("junction_id", "JUNCTION-1")),
+        junction_id=(
+            junction_id
+            or str(emergency_cfg.get("junction_id", "JUNCTION-1"))
+        ),
     )
-    prediction_cfg = cfg.get("prediction", {})
+    prediction_cfg = (
+        selected_junction_cfg.get("prediction", cfg.get("prediction", {}))
+        if isinstance(selected_junction_cfg, dict)
+        else cfg.get("prediction", {})
+    )
     congestion_predictor = None
     if bool(prediction_cfg.get("enabled", True)):
         congestion_predictor = CongestionPredictor(
@@ -255,6 +284,7 @@ def _build_analyzer_from_sidebar(
         signal_controller=signal_controller,
         emergency_enabled=bool(emergency_cfg.get("enabled", False)),
         congestion_predictor=congestion_predictor,
+        junction_id=junction_id or str(emergency_cfg.get("junction_id", "JUNCTION-1")),
     )
 
 
@@ -272,6 +302,12 @@ def main() -> None:
     det_cfg = cfg.get("detector", {})
     sig_cfg = cfg.get("signal", {})
     emergency_cfg = cfg.get("emergency", {})
+    junction_configs = cfg.get("junctions")
+    available_junction_ids = (
+        list(junction_configs.keys())
+        if isinstance(junction_configs, dict) and junction_configs
+        else [str(emergency_cfg.get("junction_id", "JUNCTION-1"))]
+    )
 
     st.title("🚦 AI Automated Traffic Signal Management System")
     st.caption(
@@ -283,6 +319,12 @@ def main() -> None:
     # ---- Sidebar Configuration ----
     with st.sidebar:
         st.header("Video & System Controls")
+        selected_junction_id = st.selectbox(
+            "Configured Junction",
+            options=available_junction_ids,
+            index=0,
+            help="The selected junction owns independent observations and signal state.",
+        )
         source_choice = st.radio(
             "Video Input Source",
             options=["Sample Video (.mp4)", "Upload Traffic Video (.mp4)"],
@@ -437,6 +479,7 @@ def main() -> None:
             max_green=max_green,
             seconds_per_pcu=seconds_per_pcu,
             emergency_cfg=emergency_cfg,
+            junction_id=selected_junction_id,
         )
         resize_width = int(video_cfg.get("resize_width", 960))
         effective_max_frames = int(max_frames_limit) if max_frames_limit > 0 else None
@@ -472,6 +515,7 @@ def main() -> None:
 
             telemetry_row: dict[str, object] = {
                 "frame": event.frame_index,
+                "junction_id": analysis.junction_id,
                 "processing_fps": event.processing_fps,
                 "total_vehicles": analysis.detection_result.total_count,
                 "active_lane": snap.active_lane if snap else "N/A",

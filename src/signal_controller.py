@@ -334,7 +334,9 @@ class SignalController:
         return round(clamped, 1)
 
     def _select_next_lane(
-        self, lane_densities: dict[str, LaneDensity]
+        self,
+        lane_densities: dict[str, LaneDensity],
+        coordination_context: dict[str, object] | None = None,
     ) -> tuple[str, str]:
         """Pick the next lane to receive GREEN while preventing starvation."""
         if len(self.lane_names) == 1:
@@ -351,6 +353,20 @@ class SignalController:
             name: (lane_densities[name].pcu_score if name in lane_densities else 0.0)
             for name in self.lane_names
         }
+        effective_pcu_map = dict(pcu_map)
+        coordination_reasons: dict[str, str] = {}
+        if coordination_context:
+            for name in self.lane_names:
+                coordination = coordination_context.get(name)
+                if coordination is not None:
+                    multiplier = getattr(coordination, "green_multiplier", 1.0)
+                    if isinstance(multiplier, (int, float)) and multiplier > 0:
+                        effective_pcu_map[name] = pcu_map[name] * float(multiplier)
+                        coordination_reasons[name] = getattr(
+                            coordination,
+                            "reason",
+                            "Coordination adjustment",
+                        )
         other_lanes = [name for name in self.lane_names if name != self.active_lane]
         other_waiting = [name for name in other_lanes if pcu_map[name] > 0.0]
 
@@ -377,11 +393,18 @@ class SignalController:
             chosen = max(
                 other_waiting,
                 key=lambda name: (
-                    pcu_map[name],
+                    effective_pcu_map[name],
                     self.skipped_cycles[name],
                     -self.lane_names.index(name),
                 ),
             )
+            coordination_reason = coordination_reasons.get(chosen)
+            if coordination_reason and effective_pcu_map[chosen] != pcu_map[chosen]:
+                return (
+                    chosen,
+                    f"Highest Demand (PCU {pcu_map[chosen]:.1f}; "
+                    f"{coordination_reason})",
+                )
             return chosen, f"Highest Demand (PCU {pcu_map[chosen]:.1f})"
 
         # 3. Only current active lane has waiting traffic (allow one repeat, then rotate fairly)
@@ -400,6 +423,7 @@ class SignalController:
         lane_densities: dict[str, LaneDensity],
         reason: str,
         increment_cycle: bool = True,
+        coordination_context: dict[str, object] | None = None,
     ) -> None:
         """Activate GREEN on the chosen lane and update starvation counters."""
         if lane_name == self.active_lane and increment_cycle:
@@ -410,7 +434,27 @@ class SignalController:
         self.active_lane = lane_name
         self.phase = "GREEN"
         pcu = lane_densities[lane_name].pcu_score if lane_name in lane_densities else 0.0
-        self.assigned_green_seconds = self.compute_green_duration(pcu)
+        assigned_green = self.compute_green_duration(pcu)
+        if (
+            self.mode == "adaptive"
+            and self._emergency_lane != lane_name
+            and coordination_context
+        ):
+            coordination = coordination_context.get(lane_name)
+            multiplier = (
+                getattr(coordination, "green_multiplier", 1.0)
+                if coordination is not None
+                else 1.0
+            )
+            if isinstance(multiplier, (int, float)) and multiplier > 0:
+                assigned_green = max(
+                    self.min_green_seconds,
+                    min(
+                        self.max_green_seconds,
+                        round(assigned_green * float(multiplier), 1),
+                    ),
+                )
+        self.assigned_green_seconds = assigned_green
         self.remaining_seconds = self.assigned_green_seconds
         self.selection_reason = reason
         if increment_cycle:
@@ -425,7 +469,9 @@ class SignalController:
                 self.skipped_cycles[other] += 1
 
     def initialize_from_densities(
-        self, lane_densities: dict[str, LaneDensity]
+        self,
+        lane_densities: dict[str, LaneDensity],
+        coordination_context: dict[str, object] | None = None,
     ) -> SignalSnapshot:
         """On the very first frame, start GREEN on the highest-demand lane immediately."""
         if not self._initialized_with_density:
@@ -445,7 +491,11 @@ class SignalController:
                     else "Initial Round-Robin"
                 )
                 self._start_green_phase(
-                    busiest, lane_densities, reason=reason, increment_cycle=False
+                    busiest,
+                    lane_densities,
+                    reason=reason,
+                    increment_cycle=False,
+                    coordination_context=coordination_context,
                 )
         return self.snapshot()
 
@@ -454,6 +504,7 @@ class SignalController:
         elapsed_seconds: float,
         lane_densities: dict[str, LaneDensity],
         emergency_input: EmergencySignal | None = None,
+        coordination_context: dict[str, object] | None = None,
     ) -> SignalSnapshot:
         """Advance signal timers by elapsed_seconds and transition phases if needed."""
         dt = float(elapsed_seconds)
@@ -461,7 +512,10 @@ class SignalController:
             raise ValueError("elapsed_seconds must be finite.")
         dt = max(0.0, dt)
         if not self._initialized_with_density:
-            self.initialize_from_densities(lane_densities)
+            self.initialize_from_densities(
+                lane_densities,
+                coordination_context=coordination_context,
+            )
 
         self._update_emergency_input(emergency_input)
         while dt > 0.0:
@@ -522,8 +576,16 @@ class SignalController:
                     self.phase = "ALL_RED"
                     self.remaining_seconds = self.all_red_seconds
                 else:
-                    next_lane, reason = self._select_next_lane(lane_densities)
-                    self._start_green_phase(next_lane, lane_densities, reason=reason)
+                    next_lane, reason = self._select_next_lane(
+                        lane_densities,
+                        coordination_context=coordination_context,
+                    )
+                    self._start_green_phase(
+                        next_lane,
+                        lane_densities,
+                        reason=reason,
+                        coordination_context=coordination_context,
+                    )
             elif self.phase == "YELLOW":
                 if self.all_red_seconds > 0.0:
                     self.phase = "ALL_RED"
@@ -535,15 +597,31 @@ class SignalController:
                             self._emergency_clearance_lane,
                         )
                 else:
-                    next_lane, reason = self._select_next_lane(lane_densities)
-                    self._start_green_phase(next_lane, lane_densities, reason=reason)
+                    next_lane, reason = self._select_next_lane(
+                        lane_densities,
+                        coordination_context=coordination_context,
+                    )
+                    self._start_green_phase(
+                        next_lane,
+                        lane_densities,
+                        reason=reason,
+                        coordination_context=coordination_context,
+                    )
             else:  # ALL_RED
                 if self._emergency_lane is not None:
                     next_lane = self._emergency_lane
                     reason = "Emergency Priority"
                 else:
-                    next_lane, reason = self._select_next_lane(lane_densities)
-                self._start_green_phase(next_lane, lane_densities, reason=reason)
+                    next_lane, reason = self._select_next_lane(
+                        lane_densities,
+                        coordination_context=coordination_context,
+                    )
+                self._start_green_phase(
+                    next_lane,
+                    lane_densities,
+                    reason=reason,
+                    coordination_context=coordination_context,
+                )
                 self._emergency_clearance = False
                 self._emergency_clearance_lane = None
                 if self._emergency_lane == next_lane:

@@ -64,6 +64,111 @@ prediction:
   prediction_interval_seconds: 30
   database_path: ":memory:"
 
+# 8. Phase 4 example junction configurations
+# These remain independent: each junction needs its own observations, controller,
+# predictor, and state. The legacy sections above remain the JUNCTION-1 fallback.
+junctions:
+  JUNCTION-1:
+    enabled: true
+    lanes:
+      Lane 1 (North): [[0.05, 0.15], [0.45, 0.15], [0.45, 0.48], [0.05, 0.48]]
+      Lane 2 (East): [[0.55, 0.15], [0.95, 0.15], [0.95, 0.48], [0.55, 0.48]]
+      Lane 3 (South): [[0.55, 0.52], [0.95, 0.52], [0.95, 0.90], [0.55, 0.90]]
+      Lane 4 (West): [[0.05, 0.52], [0.45, 0.52], [0.45, 0.90], [0.05, 0.90]]
+    signal:
+      min_green_seconds: 10
+      max_green_seconds: 60
+      base_green_seconds: 10
+      seconds_per_pcu: 1.8
+      yellow_seconds: 3
+      all_red_seconds: 1
+      fixed_timer_seconds: 30
+    prediction:
+      enabled: true
+      history_window_seconds: 1800
+      forecast_horizon_seconds: 300
+      minimum_observations: 3
+      smoothing_window_observations: 3
+      prediction_interval_seconds: 30
+      database_path: ":memory:"
+    emergency:
+      enabled: false
+      timeout_seconds: 120
+      recovery_green_seconds: 5
+      input_max_age_seconds: 5
+
+  JUNCTION-2:
+    enabled: true
+    lanes:
+      Lane 1 (North): [[0.05, 0.15], [0.45, 0.15], [0.45, 0.48], [0.05, 0.48]]
+      Lane 2 (East): [[0.55, 0.15], [0.95, 0.15], [0.95, 0.48], [0.55, 0.48]]
+      Lane 3 (South): [[0.55, 0.52], [0.95, 0.52], [0.95, 0.90], [0.55, 0.90]]
+      Lane 4 (West): [[0.05, 0.52], [0.45, 0.52], [0.45, 0.90], [0.05, 0.90]]
+    signal:
+      min_green_seconds: 10
+      max_green_seconds: 60
+      base_green_seconds: 10
+      seconds_per_pcu: 1.8
+      yellow_seconds: 3
+      all_red_seconds: 1
+      fixed_timer_seconds: 30
+    prediction:
+      enabled: true
+      history_window_seconds: 1800
+      forecast_horizon_seconds: 300
+      minimum_observations: 3
+      smoothing_window_observations: 3
+      prediction_interval_seconds: 30
+      database_path: ":memory:"
+    emergency:
+      enabled: false
+      timeout_seconds: 120
+      recovery_green_seconds: 5
+      input_max_age_seconds: 5
+
+  JUNCTION-3:
+    enabled: true
+    lanes:
+      Lane 1 (North): [[0.05, 0.15], [0.45, 0.15], [0.45, 0.48], [0.05, 0.48]]
+      Lane 2 (East): [[0.55, 0.15], [0.95, 0.15], [0.95, 0.48], [0.55, 0.48]]
+      Lane 3 (South): [[0.55, 0.52], [0.95, 0.52], [0.95, 0.90], [0.55, 0.90]]
+      Lane 4 (West): [[0.05, 0.52], [0.45, 0.52], [0.45, 0.90], [0.05, 0.90]]
+    signal:
+      min_green_seconds: 10
+      max_green_seconds: 60
+      base_green_seconds: 10
+      seconds_per_pcu: 1.8
+      yellow_seconds: 3
+      all_red_seconds: 1
+      fixed_timer_seconds: 30
+    prediction:
+      enabled: true
+      history_window_seconds: 1800
+      forecast_horizon_seconds: 300
+      minimum_observations: 3
+      smoothing_window_observations: 3
+      prediction_interval_seconds: 30
+      database_path: ":memory:"
+    emergency:
+      enabled: false
+      timeout_seconds: 120
+      recovery_green_seconds: 5
+      input_max_age_seconds: 5
+
+road_connections:
+  - from_junction: JUNCTION-1
+    from_lane: Lane 2 (East)
+    to_junction: JUNCTION-2
+    to_lane: Lane 1 (North)
+    capacity_pcu: 25.0
+    max_age_seconds: 10.0
+  - from_junction: JUNCTION-2
+    from_lane: Lane 2 (East)
+    to_junction: JUNCTION-3
+    to_lane: Lane 1 (North)
+    capacity_pcu: 25.0
+    max_age_seconds: 10.0
+
 # 7. Default Normalized Lane Polygons (0.0 to 1.0 of frame width/height)
 # Used when running a single wide-angle intersection video
 lanes:

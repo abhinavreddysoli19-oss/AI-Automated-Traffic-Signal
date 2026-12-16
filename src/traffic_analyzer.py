@@ -46,6 +46,9 @@ class FrameTrafficAnalysis:
     emergency_events: list[EmergencyEvent] = field(default_factory=list)
     lane_forecasts: dict[str, LaneForecast] = field(default_factory=dict)
     forecast_evaluations: list[ForecastEvaluation] = field(default_factory=list)
+    junction_id: str | None = None
+    coordination: dict[str, object] = field(default_factory=dict)
+    communication_status: str = "LEGACY_SINGLE_JUNCTION"
 
 
 class TrafficAnalyzer:
@@ -61,6 +64,7 @@ class TrafficAnalyzer:
         emergency_provider: EmergencySignalProvider | None = None,
         congestion_predictor: CongestionPredictor | None = None,
         predictor: CongestionPredictor | None = None,
+        junction_id: str | None = None,
     ) -> None:
         self.detector = detector
         self.lane_counter = lane_counter
@@ -69,6 +73,7 @@ class TrafficAnalyzer:
         self.emergency_enabled = bool(emergency_enabled)
         self.emergency_provider = emergency_provider
         self.congestion_predictor = congestion_predictor or predictor
+        self.junction_id = junction_id
         self.emergency_events: list[EmergencyEvent] = []
 
     @classmethod
@@ -208,6 +213,7 @@ class TrafficAnalyzer:
             emergency_events=new_emergency_events,
             lane_forecasts=lane_forecasts,
             forecast_evaluations=forecast_evaluations,
+            junction_id=self.junction_id,
         )
 
     def annotate_frame(
