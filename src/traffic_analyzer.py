@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 import time
 from typing import Iterator
@@ -14,8 +14,19 @@ import numpy as np
 import pandas as pd
 
 from src.density_estimator import DensityEstimator, LaneDensity
+from src.ambulance_detector import AmbulanceDetector, AmbulanceFrameStatus
 from src.detector import Detection, DetectionResult, VehicleDetector
+from src.emergency_detection import (
+    EmergencyEvent,
+    EmergencySignal,
+    EmergencySignalProvider,
+)
 from src.lane_counter import LaneCounter, LaneStats
+from src.congestion_predictor import (
+    CongestionPredictor,
+    ForecastEvaluation,
+    LaneForecast,
+)
 from src.signal_controller import SignalController, SignalSnapshot, draw_signal_panel
 from src.utils import draw_hud_panel, load_config, resize_frame
 
@@ -30,6 +41,16 @@ class FrameTrafficAnalysis:
     lane_densities: dict[str, LaneDensity]
     busiest_lane: LaneDensity | None
     signal_snapshot: SignalSnapshot | None = None
+    emergency_status: str = "DISABLED"
+    emergency_source: str = "none"
+    emergency_priority_lane: str | None = None
+    emergency_events: list[EmergencyEvent] = field(default_factory=list)
+    lane_forecasts: dict[str, LaneForecast] = field(default_factory=dict)
+    forecast_evaluations: list[ForecastEvaluation] = field(default_factory=list)
+    junction_id: str | None = None
+    coordination: dict[str, object] = field(default_factory=dict)
+    communication_status: str = "LEGACY_SINGLE_JUNCTION"
+    ambulance_status: AmbulanceFrameStatus | None = None
 
 
 class TrafficAnalyzer:
@@ -41,11 +62,48 @@ class TrafficAnalyzer:
         lane_counter: LaneCounter,
         density_estimator: DensityEstimator,
         signal_controller: SignalController | None = None,
+        emergency_enabled: bool = False,
+        emergency_provider: EmergencySignalProvider | None = None,
+        congestion_predictor: CongestionPredictor | None = None,
+        predictor: CongestionPredictor | None = None,
+        junction_id: str | None = None,
+        ambulance_detector: AmbulanceDetector | None = None,
+        ambulance_priority_enabled: bool = True,
     ) -> None:
+        self.congestion_predictor = congestion_predictor or predictor
+        component_junction_ids: list[str] = []
+        for component_id in (
+            junction_id,
+            signal_controller.junction_id if signal_controller is not None else None,
+            (
+                self.congestion_predictor.junction_id
+                if self.congestion_predictor is not None
+                else None
+            ),
+        ):
+            if component_id is None:
+                continue
+            if not isinstance(component_id, str) or not component_id.strip():
+                raise ValueError("Junction ID must be a non-empty string.")
+            component_junction_ids.append(component_id.strip())
+        if len(set(component_junction_ids)) > 1:
+            raise ValueError(
+                "Traffic analyzer, signal controller, and predictor junction IDs must match."
+            )
+
         self.detector = detector
         self.lane_counter = lane_counter
         self.density_estimator = density_estimator
         self.signal_controller = signal_controller
+        self.emergency_enabled = bool(emergency_enabled)
+        self.emergency_provider = emergency_provider
+        self.ambulance_detector = ambulance_detector
+        self.ambulance_priority_enabled = bool(ambulance_priority_enabled)
+        self._ai_request_active = False
+        self._ai_request_track_id: int | None = None
+        self._ai_suppressed_track_ids: set[int] = set()
+        self.junction_id = component_junction_ids[0] if component_junction_ids else None
+        self.emergency_events: list[EmergencyEvent] = []
 
     @classmethod
     def from_config(
@@ -54,17 +112,59 @@ class TrafficAnalyzer:
         signal_controller: SignalController | None = None,
     ) -> TrafficAnalyzer:
         """Build a TrafficAnalyzer using settings from YAML config."""
+        cfg = load_config(config_path)
+        emergency_cfg = cfg.get("emergency", {})
+        ambulance_cfg = cfg.get("ambulance", {})
+        prediction_cfg = cfg.get("prediction", {})
+        density_estimator = DensityEstimator.from_config(config_path)
+        congestion_predictor = None
+        if bool(prediction_cfg.get("enabled", True)):
+            congestion_predictor = CongestionPredictor(
+                density_estimator=density_estimator,
+                junction_id=str(prediction_cfg.get("junction_id", emergency_cfg.get("junction_id", "JUNCTION-1"))),
+                history_window_seconds=float(prediction_cfg.get("history_window_seconds", 1800)),
+                forecast_horizon_seconds=float(prediction_cfg.get("forecast_horizon_seconds", 300)),
+                minimum_observations=int(prediction_cfg.get("minimum_observations", 3)),
+                smoothing_window_observations=int(prediction_cfg.get("smoothing_window_observations", 3)),
+                prediction_interval_seconds=float(prediction_cfg.get("prediction_interval_seconds", 30)),
+                database_path=str(prediction_cfg.get("database_path", ":memory:")),
+            )
         return cls(
             detector=VehicleDetector.from_config(config_path),
             lane_counter=LaneCounter.from_config(config_path),
-            density_estimator=DensityEstimator.from_config(config_path),
+            density_estimator=density_estimator,
             signal_controller=signal_controller,
+            emergency_enabled=bool(emergency_cfg.get("enabled", False)),
+            congestion_predictor=congestion_predictor,
+            ambulance_detector=(
+                AmbulanceDetector(
+                    model_path=ambulance_cfg.get(
+                        "model_path", "models/ambulance_yolov8.pt"
+                    ),
+                    confidence_threshold=float(
+                        ambulance_cfg.get("confidence_threshold", 0.55)
+                    ),
+                    confirmation_frames=int(
+                        ambulance_cfg.get("confirmation_frames", 3)
+                    ),
+                    stale_frames=int(ambulance_cfg.get("stale_frames", 5)),
+                    device=str(ambulance_cfg.get("device", "cpu")),
+                    iou_threshold=float(ambulance_cfg.get("iou_threshold", 0.30)),
+                )
+                if bool(ambulance_cfg.get("enabled", True))
+                else None
+            ),
+            ambulance_priority_enabled=bool(
+                ambulance_cfg.get("priority_enabled", True)
+            ),
         )
 
     def analyze_frame(
         self,
         frame: np.ndarray,
         elapsed_seconds: float = 0.0,
+        emergency_input: EmergencySignal | None = None,
+        observed_at: datetime | None = None,
     ) -> FrameTrafficAnalysis:
         """Run detection, lane mapping, PCU density, and optional signal step."""
         detection_result = self.detector.detect(frame)
@@ -73,11 +173,147 @@ class TrafficAnalyzer:
         )
         lane_densities = self.density_estimator.estimate_all(lane_stats)
         busiest_lane = self.density_estimator.get_busiest_lane(lane_densities)
-        signal_snapshot = (
-            self.signal_controller.step(elapsed_seconds, lane_densities)
-            if self.signal_controller is not None
+        ambulance_status = (
+            self.ambulance_detector.detect(frame, self.lane_counter)
+            if self.ambulance_detector is not None
             else None
         )
+        if ambulance_status is not None:
+            visible_track_ids = {
+                detection.track_id for detection in ambulance_status.detections
+            }
+            if ambulance_status.track_id is not None:
+                visible_track_ids.add(ambulance_status.track_id)
+            self._ai_suppressed_track_ids.intersection_update(visible_track_ids)
+        lane_forecasts: dict[str, LaneForecast] = {}
+        forecast_evaluations: list[ForecastEvaluation] = []
+        if self.congestion_predictor is not None:
+            lane_forecasts, forecast_evaluations = self.congestion_predictor.observe_and_predict(
+                lane_densities,
+                observed_at or datetime.now(timezone.utc),
+            )
+        if (
+            self.emergency_enabled
+            and emergency_input is None
+            and self.emergency_provider is not None
+        ):
+            emergency_input = self.emergency_provider.get_signal()
+
+        if (
+            emergency_input is None
+            and ambulance_status is not None
+            and ambulance_status.model_available
+            and self.ambulance_priority_enabled
+        ):
+            if (
+                ambulance_status.request_active
+                and ambulance_status.lane_name
+                and ambulance_status.track_id
+                not in self._ai_suppressed_track_ids
+            ):
+                emergency_input = EmergencySignal(
+                    active=True,
+                    lane_name=ambulance_status.lane_name,
+                    source="ai_ambulance_detection",
+                    timestamp=observed_at or datetime.now(timezone.utc),
+                    junction_id=self.junction_id,
+                )
+                self._ai_request_active = True
+                self._ai_request_track_id = ambulance_status.track_id
+            elif self._ai_request_active:
+                emergency_input = EmergencySignal(
+                    active=False,
+                    source="ai_ambulance_detection",
+                    timestamp=observed_at or datetime.now(timezone.utc),
+                    junction_id=self.junction_id,
+                )
+                self._ai_request_active = False
+                self._ai_request_track_id = None
+
+        emergency_status = "DISABLED"
+        emergency_source = "none"
+        emergency_priority_lane: str | None = None
+        new_emergency_events: list[EmergencyEvent] = []
+        if self.signal_controller is not None:
+            is_ai_ambulance_input = (
+                isinstance(emergency_input, EmergencySignal)
+                and emergency_input.source == "ai_ambulance_detection"
+            )
+            if self.emergency_enabled or (
+                is_ai_ambulance_input and self.ambulance_priority_enabled
+            ):
+                signal_snapshot = self.signal_controller.step(
+                    elapsed_seconds, lane_densities, emergency_input=emergency_input
+                )
+                emergency_status = signal_snapshot.emergency_status
+                emergency_priority_lane = signal_snapshot.emergency_lane
+                emergency_source = signal_snapshot.emergency_source
+                if isinstance(emergency_input, EmergencySignal):
+                    emergency_source = emergency_input.source
+                    if emergency_input.active and emergency_input.source == "demo":
+                        emergency_status = (
+                            "DEMO ONLY"
+                            if signal_snapshot.emergency_status == "ACTIVE"
+                            else "DEMO INPUT REJECTED"
+                        )
+                elif emergency_input is None and self.emergency_provider is None:
+                    emergency_status = (
+                        "INPUT LOST — RECOVERING"
+                        if signal_snapshot.emergency_status == "RECOVERING"
+                        else "EXTERNAL INPUT NOT CONNECTED"
+                    )
+            else:
+                signal_snapshot = self.signal_controller.step(
+                    elapsed_seconds, lane_densities
+                )
+                if emergency_input is not None:
+                    source = (
+                        emergency_input.source
+                        if isinstance(emergency_input, EmergencySignal)
+                        else "unknown"
+                    )
+                    lane = (
+                        emergency_input.lane_name
+                        if isinstance(emergency_input, EmergencySignal)
+                        else None
+                    )
+                    self.signal_controller.record_rejected_emergency(
+                        "DISABLED",
+                        "input_ignored_emergency_priority_disabled",
+                        lane,
+                        source,
+                    )
+                if (
+                    ambulance_status is not None
+                    and ambulance_status.state in ("CONFIRMED", "LANE_UNCERTAIN")
+                ):
+                    emergency_status = "AI PRIORITY DISABLED"
+            new_emergency_events = self.signal_controller.drain_emergency_events()
+            self.emergency_events.extend(new_emergency_events)
+            if any(
+                event.source == "ai_ambulance_detection"
+                and event.status in ("TIMED_OUT", "REJECTED", "INVALID", "EXPIRED")
+                for event in new_emergency_events
+            ):
+                if self._ai_request_track_id is not None:
+                    self._ai_suppressed_track_ids.add(self._ai_request_track_id)
+                self._ai_request_active = False
+                self._ai_request_track_id = None
+            if any(event.status == "LOST" for event in new_emergency_events):
+                emergency_status = "INPUT LOST — RECOVERING"
+            elif any(
+                event.status in ("INVALID", "EXPIRED", "REJECTED")
+                for event in new_emergency_events
+            ):
+                emergency_status = "INPUT REJECTED"
+            elif (
+                signal_snapshot.emergency_status != "RECOVERING"
+                and any(event.status == "TIMED_OUT" for event in new_emergency_events)
+            ):
+                emergency_status = "TIMED OUT"
+        else:
+            signal_snapshot = None
+
         return FrameTrafficAnalysis(
             detection_result=detection_result,
             lane_stats=lane_stats,
@@ -85,6 +321,14 @@ class TrafficAnalyzer:
             lane_densities=lane_densities,
             busiest_lane=busiest_lane,
             signal_snapshot=signal_snapshot,
+            emergency_status=emergency_status,
+            emergency_source=emergency_source,
+            emergency_priority_lane=emergency_priority_lane,
+            emergency_events=new_emergency_events,
+            lane_forecasts=lane_forecasts,
+            forecast_evaluations=forecast_evaluations,
+            junction_id=self.junction_id,
+            ambulance_status=ambulance_status,
         )
 
     def annotate_frame(
@@ -127,6 +371,11 @@ class TrafficAnalyzer:
         draw_hud_panel(annotated, hud_lines, origin=(14, 10))
         if analysis.signal_snapshot is not None:
             annotated = draw_signal_panel(annotated, analysis.signal_snapshot)
+        if self.ambulance_detector is not None and analysis.ambulance_status is not None:
+            annotated = self.ambulance_detector.annotate_frame(
+                annotated,
+                analysis.ambulance_status,
+            )
         return annotated
 
 
@@ -139,6 +388,8 @@ class VideoFrameEvent:
     annotated_frame: np.ndarray
     analysis: FrameTrafficAnalysis
     processing_fps: float = 0.0
+    observed_at: datetime | None = None
+    elapsed_seconds: float = 0.0
 
 
 def build_lane_table_rows(analysis: FrameTrafficAnalysis) -> list[dict[str, object]]:
@@ -149,6 +400,7 @@ def build_lane_table_rows(analysis: FrameTrafficAnalysis) -> list[dict[str, obje
         signal_state = snap.lane_states.get(lane_name, "N/A") if snap else "N/A"
         wait_turns = snap.skipped_cycles.get(lane_name, 0) if snap else 0
         counts = density.counts_by_class
+        forecast = analysis.lane_forecasts.get(lane_name)
         rows.append(
             {
                 "Lane": lane_name,
@@ -161,6 +413,12 @@ def build_lane_table_rows(analysis: FrameTrafficAnalysis) -> list[dict[str, obje
                 "PCU Load": density.pcu_score,
                 "Density": density.density_level,
                 "Wait Turns": wait_turns,
+                "Predicted PCU": forecast.predicted_pcu if forecast else None,
+                "Predicted Density": (
+                    forecast.predicted_density_level if forecast else None
+                ),
+                "Forecast Status": forecast.status if forecast else "disabled",
+                "Forecast Horizon (s)": forecast.horizon_seconds if forecast else None,
             }
         )
     return rows
@@ -223,7 +481,12 @@ def stream_video_analysis(
 
             t_start = time.perf_counter()
             resized = resize_frame(frame, resize_width)
-            analysis = analyzer.analyze_frame(resized, elapsed_seconds=step_seconds)
+            observed_at = datetime.now(timezone.utc)
+            analysis = analyzer.analyze_frame(
+                resized,
+                elapsed_seconds=step_seconds,
+                observed_at=observed_at,
+            )
             annotated = analyzer.annotate_frame(resized, analysis, frame_index=frames_read)
             elapsed = max(1e-6, time.perf_counter() - t_start)
             yield VideoFrameEvent(
@@ -232,6 +495,8 @@ def stream_video_analysis(
                 annotated_frame=annotated,
                 analysis=analysis,
                 processing_fps=round(1.0 / elapsed, 2),
+                observed_at=observed_at,
+                elapsed_seconds=step_seconds,
             )
     finally:
         cap.release()

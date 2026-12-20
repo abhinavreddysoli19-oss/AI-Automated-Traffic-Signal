@@ -1,0 +1,28 @@
+[theme]
+base = "dark"
+primaryColor = "#A855F7"
+backgroundColor = "#120D20"
+secondaryBackgroundColor = "#1A1230"
+textColor = "#FFFFFF"
+font = "sans serif"
+borderColor = "#713A91"
+dataframeBorderColor = "#713A91"
+dataframeHeaderBackgroundColor = "#26163F"
+dataframeHeaderTextColor = "#C084FC"
+showSidebarBorder = true
+showWidgetBorder = true
+chartCategoricalColors = ["#A855F7", "#FF4D9D", "#E879F9", "#F000B8", "#C084FC", "#FB7185"]
+chartSequentialColors = [
+  "#170F29",
+  "#120D20",
+  "#1A1230",
+  "#26163F",
+  "#32194D",
+  "#713A91",
+  "#9333EA",
+  "#A855F7",
+  "#C084FC",
+  "#E879F9",
+  "#FF4D9D",
+  "#F000B8",
+]

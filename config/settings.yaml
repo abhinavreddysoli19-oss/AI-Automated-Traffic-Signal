@@ -21,6 +21,17 @@ detector:
     5: "bus"
     7: "truck"
 
+# 2.1 Custom ambulance detector (does not fall back to COCO vehicle weights)
+ambulance:
+  enabled: true
+  model_path: "models/ambulance_yolov8.pt"
+  confidence_threshold: 0.55
+  confirmation_frames: 3
+  stale_frames: 5
+  iou_threshold: 0.30
+  device: "cpu"
+  priority_enabled: true
+
 # 3. Indian Traffic PCU (Passenger Car Unit) Weights
 # Accounts for road space and clearance time in mixed Indian traffic
 pcu_weights:
@@ -45,7 +56,146 @@ signal:
   all_red_seconds: 1
   fixed_timer_seconds: 30        # Baseline fixed timer used for comparison mode
 
-# 6. Default Normalized Lane Polygons (0.0 to 1.0 of frame width/height)
+# 6. Externally supplied emergency corridor control (no ambulance CV model is installed)
+emergency:
+  enabled: false                 # Keep disabled until a validated provider is connected
+  junction_id: "JUNCTION-1"
+  timeout_seconds: 120            # Maximum simulated priority duration per incident
+  recovery_green_seconds: 5       # Green recovery window before normal adaptive selection
+  input_max_age_seconds: 5        # Reject stale external status updates
+
+# 7. Timestamp-based congestion forecasting (does not alter adaptive signal selection)
+prediction:
+  enabled: true
+  junction_id: "JUNCTION-1"
+  history_window_seconds: 1800
+  forecast_horizon_seconds: 300
+  minimum_observations: 3
+  smoothing_window_observations: 3
+  prediction_interval_seconds: 30
+  database_path: "data/logs/congestion_history.sqlite3"
+
+dashboard:
+  stale_after_seconds: 300       # Analytics-session sample freshness; not equipment health
+
+# 8. Green corridor route for explicit dashboard progress or confirmed AI priority
+green_corridor:
+  route_id: "GREEN-CORRIDOR-1"
+  junction_ids:
+    - "JUNCTION-1"
+    - "JUNCTION-2"
+    - "JUNCTION-3"
+  lane_names:
+    - "Lane 2 (East)"
+    - "Lane 1 (North)"
+    - "Lane 1 (North)"
+
+# 9. Phase 4 example junction configurations
+# These remain independent: each junction needs its own observations, controller,
+# predictor, and state. The legacy sections above remain the JUNCTION-1 fallback.
+junctions:
+  JUNCTION-1:
+    enabled: true
+    lanes:
+      Lane 1 (North): [[0.05, 0.15], [0.45, 0.15], [0.45, 0.48], [0.05, 0.48]]
+      Lane 2 (East): [[0.55, 0.15], [0.95, 0.15], [0.95, 0.48], [0.55, 0.48]]
+      Lane 3 (South): [[0.55, 0.52], [0.95, 0.52], [0.95, 0.90], [0.55, 0.90]]
+      Lane 4 (West): [[0.05, 0.52], [0.45, 0.52], [0.45, 0.90], [0.05, 0.90]]
+    signal:
+      min_green_seconds: 10
+      max_green_seconds: 60
+      base_green_seconds: 10
+      seconds_per_pcu: 1.8
+      yellow_seconds: 3
+      all_red_seconds: 1
+      fixed_timer_seconds: 30
+    prediction:
+      enabled: true
+      history_window_seconds: 1800
+      forecast_horizon_seconds: 300
+      minimum_observations: 3
+      smoothing_window_observations: 3
+      prediction_interval_seconds: 30
+      database_path: "data/logs/congestion_history.sqlite3"
+    emergency:
+      enabled: false
+      timeout_seconds: 120
+      recovery_green_seconds: 5
+      input_max_age_seconds: 5
+
+  JUNCTION-2:
+    enabled: true
+    lanes:
+      Lane 1 (North): [[0.05, 0.15], [0.45, 0.15], [0.45, 0.48], [0.05, 0.48]]
+      Lane 2 (East): [[0.55, 0.15], [0.95, 0.15], [0.95, 0.48], [0.55, 0.48]]
+      Lane 3 (South): [[0.55, 0.52], [0.95, 0.52], [0.95, 0.90], [0.55, 0.90]]
+      Lane 4 (West): [[0.05, 0.52], [0.45, 0.52], [0.45, 0.90], [0.05, 0.90]]
+    signal:
+      min_green_seconds: 10
+      max_green_seconds: 60
+      base_green_seconds: 10
+      seconds_per_pcu: 1.8
+      yellow_seconds: 3
+      all_red_seconds: 1
+      fixed_timer_seconds: 30
+    prediction:
+      enabled: true
+      history_window_seconds: 1800
+      forecast_horizon_seconds: 300
+      minimum_observations: 3
+      smoothing_window_observations: 3
+      prediction_interval_seconds: 30
+      database_path: "data/logs/congestion_history.sqlite3"
+    emergency:
+      enabled: false
+      timeout_seconds: 120
+      recovery_green_seconds: 5
+      input_max_age_seconds: 5
+
+  JUNCTION-3:
+    enabled: true
+    lanes:
+      Lane 1 (North): [[0.05, 0.15], [0.45, 0.15], [0.45, 0.48], [0.05, 0.48]]
+      Lane 2 (East): [[0.55, 0.15], [0.95, 0.15], [0.95, 0.48], [0.55, 0.48]]
+      Lane 3 (South): [[0.55, 0.52], [0.95, 0.52], [0.95, 0.90], [0.55, 0.90]]
+      Lane 4 (West): [[0.05, 0.52], [0.45, 0.52], [0.45, 0.90], [0.05, 0.90]]
+    signal:
+      min_green_seconds: 10
+      max_green_seconds: 60
+      base_green_seconds: 10
+      seconds_per_pcu: 1.8
+      yellow_seconds: 3
+      all_red_seconds: 1
+      fixed_timer_seconds: 30
+    prediction:
+      enabled: true
+      history_window_seconds: 1800
+      forecast_horizon_seconds: 300
+      minimum_observations: 3
+      smoothing_window_observations: 3
+      prediction_interval_seconds: 30
+      database_path: "data/logs/congestion_history.sqlite3"
+    emergency:
+      enabled: false
+      timeout_seconds: 120
+      recovery_green_seconds: 5
+      input_max_age_seconds: 5
+
+road_connections:
+  - from_junction: JUNCTION-1
+    from_lane: Lane 2 (East)
+    to_junction: JUNCTION-2
+    to_lane: Lane 1 (North)
+    capacity_pcu: 25.0
+    max_age_seconds: 10.0
+  - from_junction: JUNCTION-2
+    from_lane: Lane 2 (East)
+    to_junction: JUNCTION-3
+    to_lane: Lane 1 (North)
+    capacity_pcu: 25.0
+    max_age_seconds: 10.0
+
+# 7. Default Normalized Lane Polygons (0.0 to 1.0 of frame width/height)
 # Used when running a single wide-angle intersection video
 lanes:
   Lane 1 (North): [[0.05, 0.15], [0.45, 0.15], [0.45, 0.48], [0.05, 0.48]]
