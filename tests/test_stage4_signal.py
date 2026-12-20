@@ -12,6 +12,8 @@ from src.detector import Detection, DetectionResult
 from src.lane_counter import LaneCounter
 from src.signal_controller import SignalController, draw_signal_panel
 from src.traffic_analyzer import TrafficAnalyzer, analyze_video
+from src.signal_controller import SignalSnapshot
+from app import build_fairness_monitoring_rows, count_anti_starvation_interventions
 
 
 def _densities(pcu_map: dict[str, float]) -> dict[str, LaneDensity]:
@@ -27,6 +29,68 @@ def _densities(pcu_map: dict[str, float]) -> dict[str, LaneDensity]:
         )
         for name, pcu in pcu_map.items()
     }
+
+
+def test_fairness_monitoring_uses_actual_snapshot_and_history() -> None:
+    snapshot = SignalSnapshot(
+        active_lane="North",
+        phase="GREEN",
+        remaining_seconds=12.0,
+        assigned_green_seconds=20.0,
+        lane_states={"North": "GREEN", "East": "RED", "South": "RED", "West": "RED"},
+        skipped_cycles={"North": 0, "East": 3, "South": 1, "West": 2},
+        mode="adaptive",
+        cycle_count=4,
+        selection_reason="Starvation Prevention (waited 3 turns)",
+        emergency_lane=None,
+        emergency_status="INACTIVE",
+        emergency_source="none",
+    )
+    history = [
+        {
+            "junction_id": "JUNCTION-1",
+            "Green Lane": "East",
+            "timestamp": "2026-12-20T10:00:00+00:00",
+            "Reason": "Highest Demand (PCU 8.0)",
+        },
+        {
+            "junction_id": "JUNCTION-1",
+            "Green Lane": "North",
+            "timestamp": "2026-12-20T10:00:30+00:00",
+            "Reason": "Starvation Prevention (waited 3 turns)",
+        },
+    ]
+
+    rows = build_fairness_monitoring_rows(snapshot, history, "JUNCTION-1")
+    east = next(row for row in rows if row["Lane"] == "East")
+
+    assert east["Skipped cycles"] == 3
+    assert east["Longest waiting lane"] == "YES"
+    assert east["Last green timestamp (UTC)"] == "2026-12-20T10:00:00+00:00"
+    assert count_anti_starvation_interventions(history, "JUNCTION-1") == 1
+
+
+def test_snapshot_exposes_explainable_decision_values() -> None:
+    controller = SignalController(
+        lane_names=["North", "East", "South", "West"],
+        min_green_seconds=10,
+        max_green_seconds=60,
+        base_green_seconds=10,
+        seconds_per_pcu=1.8,
+        yellow_seconds=3,
+        all_red_seconds=1,
+        max_skipped_cycles=2,
+        mode="adaptive",
+    )
+    snapshot = controller.initialize_from_densities(
+        _densities({"North": 18.0, "East": 7.0, "South": 3.0, "West": 1.0}),
+    )
+
+    assert snapshot.selection_reason
+    assert snapshot.assigned_green_seconds >= 10
+    assert snapshot.active_lane in snapshot.lane_states
+    assert set(snapshot.skipped_cycles) == {"North", "East", "South", "West"}
+    assert snapshot.emergency_status == "INACTIVE"
 
 
 def test_dynamic_green_duration_clamping() -> None:

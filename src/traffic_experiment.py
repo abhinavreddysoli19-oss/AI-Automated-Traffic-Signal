@@ -54,6 +54,20 @@ def percentage_difference(
     return round(abs(adaptive - fixed) / abs(fixed) * 100.0, 2)
 
 
+def signed_percentage_change(
+    baseline_value: float | int | None,
+    comparison_value: float | int | None,
+) -> float | None:
+    """Return signed percentage change from baseline; undefined for a zero baseline."""
+    if baseline_value is None or comparison_value is None:
+        return None
+    baseline = float(baseline_value)
+    comparison = float(comparison_value)
+    if not math.isfinite(baseline) or not math.isfinite(comparison) or baseline == 0.0:
+        return None
+    return round((comparison - baseline) / abs(baseline) * 100.0, 2)
+
+
 def _absolute_difference(
     fixed_value: float | int | None,
     adaptive_value: float | int | None,

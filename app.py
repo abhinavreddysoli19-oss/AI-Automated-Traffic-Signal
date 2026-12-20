@@ -17,7 +17,10 @@ from src.ambulance_detector import AmbulanceDetector, AmbulanceFrameStatus
 from src.density_estimator import DensityEstimator
 from src.detector import VehicleDetector
 from src.congestion_predictor import CongestionPredictor
+from src.emergency_detection import EmergencySignal
 from src.junction_coordinator import (
+    EmergencyArrivalUpdate,
+    EmergencyRoute,
     JunctionCoordinator,
     load_junction_configs,
     load_road_connections,
@@ -34,6 +37,7 @@ from src.traffic_analyzer import (
 from src.traffic_analytics import (
     MIN_FORECAST_PAIRS,
     build_junction_summary_rows,
+    observation_status,
     calculate_forecast_metrics,
     estimate_lane_red_delay,
     records_to_csv_bytes,
@@ -47,8 +51,9 @@ from src.traffic_experiment import (
 )
 from src.utils import load_config
 
-CONFIG_PATH = Path("config/settings.yaml")
-SAMPLE_VIDEO_DIR = Path("data/sample_videos")
+PROJECT_ROOT = Path(__file__).resolve().parent
+CONFIG_PATH = PROJECT_ROOT / "config" / "settings.yaml"
+SAMPLE_VIDEO_DIR = PROJECT_ROOT / "data" / "sample_videos"
 
 SIGNAL_BADGE = {
     "GREEN": "🟢 GREEN",
@@ -135,10 +140,129 @@ def _init_session_state() -> None:
         "fixed_adaptive_experiment": None,
         "fixed_adaptive_experiment_status": "NOT STARTED",
         "fixed_adaptive_experiment_error": None,
+        "green_corridor_route": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
+
+
+class _GreenCorridorProvider:
+    """Supply the existing controller with a dashboard-confirmed corridor input."""
+
+    def __init__(
+        self,
+        route_id: str,
+        junction_id: str,
+        lane_name: str,
+        source: str,
+    ) -> None:
+        if source not in ("demo", "ai_ambulance_detection"):
+            raise ValueError("Green corridor provider supports demo or confirmed AI routes only.")
+        self.route_id = route_id
+        self.junction_id = junction_id
+        self.lane_name = lane_name
+        self.source = source
+
+    def get_signal(self) -> EmergencySignal:
+        return EmergencySignal(
+            active=True,
+            lane_name=self.lane_name,
+            source=self.source,
+            timestamp=datetime.now(timezone.utc),
+            route_id=self.route_id,
+            junction_id=self.junction_id,
+        )
+
+
+def _green_corridor_route_dict(
+    status: object,
+    route: EmergencyRoute,
+) -> dict[str, object]:
+    """Create the session-safe representation of an existing route status."""
+    return {
+        "route_id": status.route_id,
+        "status": status.status,
+        "current_junction_id": status.current_junction_id,
+        "current_lane": status.current_lane,
+        "remaining_junction_ids": list(status.remaining_junction_ids),
+        "passed_junction_ids": list(status.passed_junction_ids),
+        "source": status.source,
+        "updated_at": status.updated_at.isoformat(),
+        "junction_ids": list(route.junction_ids),
+        "lane_names": list(route.lane_names),
+    }
+
+
+def _render_green_corridor_timeline(
+    container: object,
+    route_state: dict[str, object],
+    signal_snapshot: SignalSnapshot | None,
+) -> None:
+    """Render an Emergency Journey Tracker from validated coordinator route state."""
+    junction_ids = [str(value) for value in route_state.get("junction_ids", [])]
+    passed = [str(value) for value in route_state.get("passed_junction_ids", [])]
+    status = str(route_state.get("status", "INACTIVE"))
+    current = route_state.get("current_junction_id")
+    current_id = str(current) if current is not None else None
+
+    if status == "COMPLETED":
+        passed = junction_ids
+        current_id = None
+    elif status == "CANCELLED":
+        current_id = None
+
+    next_junction = None
+    remaining = [str(value) for value in route_state.get("remaining_junction_ids", [])]
+    if remaining:
+        next_junction = remaining[0]
+
+    route_lane = route_state.get("current_lane")
+    priority_lane = str(route_lane) if route_lane else "Not assigned"
+
+    if status == "COMPLETED" or status == "CANCELLED":
+        emergency_status = "NORMAL ADAPTIVE RECOVERY"
+    elif signal_snapshot is not None:
+        emergency_status = signal_snapshot.emergency_status
+    else:
+        emergency_status = "NO LIVE SIGNAL OBSERVATION"
+
+    container.markdown("#### Emergency Journey Tracker")
+    container.caption(
+        "Journey progress is updated only after a validated junction-pass event or route completion."
+    )
+
+    cards = container.columns(len(junction_ids) if junction_ids else 3)
+    for index, junction_id in enumerate(junction_ids):
+        if junction_id in passed:
+            stage = "completed"
+            marker = "✓"
+            stage_label = "COMPLETED"
+        elif junction_id == current_id:
+            stage = "active"
+            marker = str(index + 1)
+            stage_label = "CURRENT PRIORITY"
+        else:
+            stage = "pending"
+            marker = str(index + 1)
+            stage_label = "PENDING"
+
+        cards[index].markdown(
+            f"""
+            <div class="journey-node {stage}">
+                <div class="journey-marker">{marker}</div>
+                <div class="journey-junction">{junction_id}</div>
+                <div class="journey-stage">{stage_label}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    detail_cols = container.columns(4)
+    detail_cols[0].metric("Current junction", current_id or ("Complete" if status == "COMPLETED" else "None"))
+    detail_cols[1].metric("Next junction", next_junction or "No next junction")
+    detail_cols[2].metric("Priority lane", priority_lane)
+    detail_cols[3].metric("Emergency signal", emergency_status)
 
 
 def _render_kpis(
@@ -356,6 +480,144 @@ def _render_ambulance_monitoring(
             )
         else:
             container.caption("No ambulance events recorded in this session.")
+
+
+def build_fairness_monitoring_rows(
+    snapshot: SignalSnapshot | None,
+    cycle_history: list[dict[str, object]],
+    junction_id: str,
+) -> list[dict[str, object]]:
+    """Summarize controller fairness data without changing signal state."""
+    if snapshot is None:
+        return []
+
+    junction_records = [
+        record
+        for record in cycle_history
+        if str(record.get("junction_id", "")) == junction_id
+    ]
+    lane_last_green: dict[str, str] = {}
+    for record in junction_records:
+        lane_name = str(record.get("Green Lane", ""))
+        timestamp = record.get("timestamp")
+        if lane_name:
+            lane_last_green[lane_name] = str(timestamp) if timestamp is not None else "Unavailable"
+
+    rows: list[dict[str, object]] = []
+    for lane_name in snapshot.lane_states:
+        skipped = int(snapshot.skipped_cycles.get(lane_name, 0))
+        rows.append(
+            {
+                "Lane": lane_name,
+                "Skipped cycles": skipped,
+                "Last green timestamp (UTC)": lane_last_green.get(lane_name, "Unavailable"),
+                "Longest waiting lane": (
+                    "YES"
+                    if skipped == max(snapshot.skipped_cycles.values(), default=0)
+                    and skipped > 0
+                    else "NO"
+                ),
+                "Current state": snapshot.lane_states.get(lane_name, "Unavailable"),
+            }
+        )
+    return rows
+
+
+def count_anti_starvation_interventions(
+    cycle_history: list[dict[str, object]],
+    junction_id: str,
+) -> int:
+    """Count recorded controller decisions that explicitly used starvation prevention."""
+    return sum(
+        1
+        for record in cycle_history
+        if str(record.get("junction_id", "")) == junction_id
+        and "starvation" in str(record.get("Reason", "")).casefold()
+    )
+
+
+def _build_lane_decision_rows(
+    snapshot: SignalSnapshot,
+    lane_densities: dict[str, object],
+) -> list[dict[str, object]]:
+    """Build dashboard rows from actual snapshot and PCU values."""
+    rows: list[dict[str, object]] = []
+    for lane_name, lane_state in snapshot.lane_states.items():
+        density = lane_densities.get(lane_name)
+        pcu = getattr(density, "pcu_score", None)
+        rows.append(
+            {
+                "Lane": lane_name,
+                "PCU demand": round(float(pcu), 2) if pcu is not None else None,
+                "Signal state": lane_state,
+                "Skipped cycles": int(snapshot.skipped_cycles.get(lane_name, 0)),
+                "Allocated green (s)": (
+                    snapshot.assigned_green_seconds
+                    if lane_name == snapshot.active_lane
+                    else None
+                ),
+                "Priority": (
+                    "CURRENT GREEN"
+                    if lane_name == snapshot.active_lane
+                    else "WAITING"
+                ),
+            }
+        )
+    return rows
+
+
+def _render_decision_explanation(
+    container: object,
+    snapshot: SignalSnapshot | None,
+    lane_densities: dict[str, object] | None,
+) -> None:
+    """Explain the current signal decision using controller-generated values."""
+    container.markdown("#### Explainable signal decision")
+    if snapshot is None:
+        container.info("No fresh signal decision is available.")
+        return
+
+    densities = lane_densities or {}
+    reason = snapshot.selection_reason
+    reason_lower = reason.casefold()
+
+    if snapshot.emergency_lane is not None:
+        explanation = (
+            f"Emergency priority is active for **{snapshot.emergency_lane}**. "
+            f"Source: **{snapshot.emergency_source}**; status: **{snapshot.emergency_status}**. "
+            "Yellow/all-red clearance and the configured emergency timeout preserve safe transitions."
+        )
+    elif "starvation" in reason_lower:
+        explanation = (
+            f"**Anti-starvation rule applied:** {reason}. "
+            f"The threshold is {snapshot.skipped_cycles.get(snapshot.active_lane, 0)} skipped cycle(s) "
+            "observed at the decision point."
+        )
+    elif "highest demand" in reason_lower:
+        explanation = (
+            f"**Highest traffic demand:** {reason}. "
+            "The adaptive duration is calculated from the selected lane's PCU demand, bounded by the configured minimum and maximum green times."
+        )
+    elif "active demand only" in reason_lower:
+        explanation = f"**Demand-based repeat:** {reason}. The repeat was allowed within the controller's repeat cap."
+    elif "round-robin" in reason_lower or "fixed" in reason_lower:
+        explanation = f"**Fair rotation:** {reason}. No higher-demand lane changed the established selection."
+    else:
+        explanation = f"**Controller reason:** {reason}."
+
+    container.markdown(
+        f"**Active lane:** `{snapshot.active_lane}` · **Phase:** `{snapshot.phase}` · "
+        f"**Mode:** `{snapshot.mode.upper()}` · **Cycle:** `{snapshot.cycle_count}`"
+    )
+    container.info(explanation)
+
+    rows = _build_lane_decision_rows(snapshot, densities)
+    container.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    container.caption(
+        f"Allocated green: **{snapshot.assigned_green_seconds:.1f}s** · "
+        f"Remaining phase: **{snapshot.remaining_seconds:.1f}s** · "
+        f"Anti-starvation limit: **{max(snapshot.skipped_cycles.values(), default=0)}** observed wait counter(s)."
+    )
 
 
 def _render_signal_board(container: object, snap: SignalSnapshot | None) -> None:
@@ -625,17 +887,17 @@ def _render_analytics_dashboard(
             {
                 "Outgoing demand": f"{connection.from_junction} / {connection.from_lane}",
                 "Outgoing vehicles": (
-                    upstream_density.vehicle_count if upstream_density else "Unavailable"
+                    upstream_density.vehicle_count if upstream_density else None
                 ),
                 "Outgoing PCU": (
-                    upstream_density.pcu_score if upstream_density else "Unavailable"
+                    upstream_density.pcu_score if upstream_density else None
                 ),
                 "Incoming demand": f"{connection.to_junction} / {connection.to_lane}",
                 "Incoming vehicles": (
-                    downstream_density.vehicle_count if downstream_density else "Unavailable"
+                    downstream_density.vehicle_count if downstream_density else None
                 ),
                 "Incoming PCU": (
-                    downstream_density.pcu_score if downstream_density else "Unavailable"
+                    downstream_density.pcu_score if downstream_density else None
                 ),
                 "Downstream status": (
                     coordination.downstream_status if coordination else "Unavailable"
@@ -743,7 +1005,7 @@ def _render_analytics_dashboard(
             mode_rows.append(
                 {
                     "Mode": mode.upper(),
-                    "Recorded green starts": "Unavailable",
+                    "Recorded green starts": None,
                     "Simulation runs": 0,
                     "Mean assigned green (s)": None,
                     "Mean active-lane PCU": None,
@@ -878,12 +1140,161 @@ def _render_analytics_dashboard(
             )
         else:
             st.info("No road connections are configured.")
-        st.subheader("Emergency route progress")
-        st.info(
-            "No active route is registered in this dashboard session. AI detections request "
-            "priority only at the selected junction. A corridor route advances only after an "
-            "explicit, validated arrival update; elapsed time alone never advances it."
+        st.subheader("Green corridor progress")
+        corridor_cfg = cfg.get("green_corridor", {})
+        corridor_cfg = corridor_cfg if isinstance(corridor_cfg, dict) else {}
+        route_id = str(corridor_cfg.get("route_id", "GREEN-CORRIDOR-1"))
+        configured_junction_ids = tuple(
+            str(value)
+            for value in corridor_cfg.get(
+                "junction_ids",
+                ("JUNCTION-1", "JUNCTION-2", "JUNCTION-3"),
+            )
         )
+        configured_lane_names = tuple(
+            str(value)
+            for value in corridor_cfg.get(
+                "lane_names",
+                (
+                    "Lane 2 (East)",
+                    "Lane 1 (North)",
+                    "Lane 1 (North)",
+                ),
+            )
+        )
+
+        route_state = st.session_state.green_corridor_route
+        if isinstance(route_state, dict):
+            route = EmergencyRoute(
+                route_id=str(route_state["route_id"]),
+                junction_ids=tuple(str(value) for value in route_state["junction_ids"]),
+                lane_names=tuple(str(value) for value in route_state["lane_names"]),
+                source=str(route_state["source"]),
+            )
+            if str(route_state["status"]) == "ACTIVE":
+                try:
+                    coordinator.add_route(route)
+                    for passed_junction in route_state.get("passed_junction_ids", []):
+                        coordinator.apply_arrival(
+                            EmergencyArrivalUpdate(
+                                route_id=route.route_id,
+                                arrived_junction_id=str(passed_junction),
+                                timestamp=datetime.now(timezone.utc),
+                                source=route.source,
+                            )
+                        )
+                except (ValueError, KeyError):
+                    route_state = None
+                    st.session_state.green_corridor_route = None
+
+        if isinstance(route_state, dict):
+            status = str(route_state["status"])
+            current = route_state.get("current_junction_id")
+            next_ids = route_state.get("remaining_junction_ids", [])
+            next_junction = next_ids[0] if next_ids else None
+            route_lane = route_state.get("current_lane")
+            status_color = "ACTIVE" if status == "ACTIVE" else status
+
+            status_cols = st.columns(4)
+            status_cols[0].metric("Corridor status", status_color)
+            status_cols[1].metric("Current junction", current or ("Complete" if status == "COMPLETED" else "None"))
+            status_cols[2].metric("Next junction", next_junction or "No next junction")
+            status_cols[3].metric("Priority lane", route_lane or "None")
+
+            tracker_junction = current or selected_junction_id
+            tracker_observation = latest.get(tracker_junction)
+            tracker_analysis = (
+                tracker_observation.get("analysis")
+                if isinstance(tracker_observation, dict)
+                else None
+            )
+            tracker_snapshot = (
+                tracker_analysis.signal_snapshot
+                if isinstance(tracker_analysis, FrameTrafficAnalysis)
+                else None
+            )
+            _render_green_corridor_timeline(st, route_state, tracker_snapshot)
+
+            if status == "ACTIVE":
+                action_cols = st.columns(3)
+                if action_cols[0].button("Mark junction passed", width="stretch", key="green_corridor_pass"):
+                    try:
+                        advanced = coordinator.apply_arrival(
+                            EmergencyArrivalUpdate(
+                                route_id=route.route_id,
+                                arrived_junction_id=str(current),
+                                timestamp=datetime.now(timezone.utc),
+                                source=route.source,
+                            )
+                        )
+                        st.session_state.green_corridor_route = _green_corridor_route_dict(
+                            advanced,
+                            route,
+                        )
+                        st.rerun()
+                    except ValueError as error:
+                        st.error(str(error))
+                if action_cols[1].button("Cancel corridor", width="stretch", key="green_corridor_cancel"):
+                    cancelled = coordinator.cancel_route(
+                        route.route_id,
+                        timestamp=datetime.now(timezone.utc),
+                        reason="CANCELLED",
+                    )
+                    st.session_state.green_corridor_route = _green_corridor_route_dict(
+                        cancelled,
+                        route,
+                    )
+                    st.rerun()
+            if status == "COMPLETED":
+                st.success("Green corridor completed. Normal adaptive control has been restored.")
+            elif status == "CANCELLED":
+                st.warning("Green corridor cancelled. Normal adaptive control has been restored.")
+        else:
+            st.info(
+                "No green corridor is active. AI routes start only from confirmed custom-model "
+                "ambulance detections; demo routes are explicit dashboard simulation controls."
+            )
+            route_cols = st.columns(2)
+            if route_cols[0].button("Start demo green corridor", width="stretch", key="green_corridor_demo"):
+                try:
+                    route = EmergencyRoute(
+                        route_id=route_id,
+                        junction_ids=configured_junction_ids,
+                        lane_names=configured_lane_names,
+                        source="demo",
+                    )
+                    status = coordinator.add_route(route)
+                    st.session_state.green_corridor_route = _green_corridor_route_dict(status, route)
+                    st.rerun()
+                except ValueError as error:
+                    st.error(str(error))
+
+            confirmed_tracks = {
+                record.get("track_id")
+                for record in st.session_state.ambulance_event_records
+                if record.get("junction_id") == selected_junction_id
+                and record.get("detection_status") == "CONFIRMED"
+            }
+            ai_start = route_cols[1].button(
+                "Start AI ambulance corridor",
+                width="stretch",
+                key="green_corridor_ai",
+                disabled=not confirmed_tracks,
+                help="Available only after a confirmed ambulance track at the selected junction.",
+            )
+            if ai_start:
+                try:
+                    route = EmergencyRoute(
+                        route_id=route_id,
+                        junction_ids=configured_junction_ids,
+                        lane_names=configured_lane_names,
+                        source="ai_ambulance_detection",
+                    )
+                    status = coordinator.add_route(route)
+                    st.session_state.green_corridor_route = _green_corridor_route_dict(status, route)
+                    st.rerun()
+                except ValueError as error:
+                    st.error(str(error))
 
     with signal_tab:
         st.subheader("Fixed-time and adaptive operation")
@@ -1303,8 +1714,12 @@ def _build_analyzer_from_sidebar(
     raw_targets = det_cfg.get("target_classes", {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"})
     target_tuple = tuple((int(k), str(v)) for k, v in raw_targets.items())
 
+    detector_model_path = Path(str(det_cfg.get("model_path", "models/yolov8n.pt")))
+    if not detector_model_path.is_absolute():
+        detector_model_path = PROJECT_ROOT / detector_model_path
+
     detector = get_cached_detector(
-        model_path=str(det_cfg.get("model_path", "models/yolov8n.pt")),
+        model_path=str(detector_model_path),
         confidence=float(confidence),
         device=str(det_cfg.get("device", "cpu")),
         target_classes=target_tuple,
@@ -1335,10 +1750,14 @@ def _build_analyzer_from_sidebar(
     ambulance_cfg = cfg.get("ambulance", {})
     ambulance_detector = None
     if include_ambulance_detector and bool(ambulance_cfg.get("enabled", True)):
+        ambulance_model_path = Path(str(
+            ambulance_cfg.get("model_path", "models/ambulance_yolov8.pt")
+        ))
+        if not ambulance_model_path.is_absolute():
+            ambulance_model_path = PROJECT_ROOT / ambulance_model_path
+
         ambulance_detector = get_cached_ambulance_detector(
-            model_path=str(
-                ambulance_cfg.get("model_path", "models/ambulance_yolov8.pt")
-            ),
+            model_path=str(ambulance_model_path),
             confidence=float(ambulance_cfg.get("confidence_threshold", 0.55)),
             confirmation_frames=int(ambulance_cfg.get("confirmation_frames", 3)),
             stale_frames=int(ambulance_cfg.get("stale_frames", 5)),
@@ -1370,6 +1789,11 @@ def _build_analyzer_from_sidebar(
     )
     congestion_predictor = None
     if include_congestion_predictor and bool(prediction_cfg.get("enabled", True)):
+        prediction_database = str(prediction_cfg.get("database_path", "data/logs/congestion_history.sqlite3"))
+        prediction_database_path = Path(prediction_database)
+        if prediction_database != ":memory:" and not prediction_database_path.is_absolute():
+            prediction_database_path = PROJECT_ROOT / prediction_database_path
+
         congestion_predictor = CongestionPredictor(
             density_estimator=density_estimator,
             junction_id=(
@@ -1386,7 +1810,11 @@ def _build_analyzer_from_sidebar(
             minimum_observations=int(prediction_cfg.get("minimum_observations", 3)),
             smoothing_window_observations=int(prediction_cfg.get("smoothing_window_observations", 3)),
             prediction_interval_seconds=float(prediction_cfg.get("prediction_interval_seconds", 30)),
-            database_path=str(prediction_cfg.get("database_path", ":memory:")),
+            database_path=(
+                ":memory:"
+                if prediction_database == ":memory:"
+                else str(prediction_database_path)
+            ),
         )
     return TrafficAnalyzer(
         detector=detector,
@@ -1420,15 +1848,176 @@ def _render_fixed_adaptive_experiment(
     max_frames_limit: int,
     video_cfg: dict[str, object],
     emergency_cfg: dict[str, object],
+    stale_after_seconds: float,
 ) -> None:
     """Render and run a paired replay against the currently selected video and junction."""
     st.divider()
     st.header("Fixed vs Adaptive Performance Experiment")
+    st.subheader("Advanced Traffic Performance Analytics")
     st.caption(
         "One video is decoded once; each processed frame's detections and lane PCU values "
         "are replayed into independent fixed and adaptive signal controllers. This is a "
         "signal-schedule simulation, not a measurement of throughput or actual waiting time."
     )
+
+    junctions = cfg.get("junctions", {})
+    available_junction_ids = (
+        list(junctions.keys())
+        if isinstance(junctions, dict) and junctions
+        else [junction_id]
+    )
+    performance_columns = st.columns([1, 1.25])
+    selected_performance_junction = performance_columns[0].selectbox(
+        "Experiment junction",
+        options=available_junction_ids,
+        index=(
+            available_junction_ids.index(junction_id)
+            if junction_id in available_junction_ids
+            else 0
+        ),
+        key="performance_experiment_junction",
+    )
+    experiment_view = performance_columns[1].selectbox(
+        "Analytics view",
+        options=[
+            "Fixed vs Adaptive Replay",
+            "Network Performance Overview",
+            "Emergency Priority Comparison",
+        ],
+        key="performance_experiment_view",
+    )
+    junction_id = str(selected_performance_junction)
+
+    latest_observations = st.session_state.latest_junction_observations
+    overview_rows = []
+    category_totals: dict[str, int] = {}
+    for overview_junction_id in available_junction_ids:
+        observation = latest_observations.get(str(overview_junction_id))
+        observed_at = observation.get("observed_at") if isinstance(observation, dict) else None
+        freshness = observation_status(observed_at, datetime.now(timezone.utc), stale_after_seconds)
+        if not isinstance(observation, dict) or freshness != "AVAILABLE":
+            overview_rows.append(
+                {
+                    "Junction": str(overview_junction_id),
+                    "Vehicles": None,
+                    "PCU": None,
+                    "Congestion": "Unavailable",
+                }
+            )
+            continue
+        lane_metrics = observation.get("lane_metrics", [])
+        pcu_total = sum(
+            float(lane.get("PCU", 0))
+            for lane in lane_metrics
+            if isinstance(lane, dict)
+        )
+        congestion_levels = [
+            str(lane.get("Density", "Unavailable"))
+            for lane in lane_metrics
+            if isinstance(lane, dict)
+        ]
+        congestion_rank = {"Low": 1, "Moderate": 2, "High": 3, "Severe": 4}
+        congestion = max(
+            congestion_levels,
+            key=lambda level: congestion_rank.get(level, 0),
+            default="Unavailable",
+        )
+        overview_rows.append(
+            {
+                "Junction": str(overview_junction_id),
+                "Vehicles": observation.get("vehicle_count"),
+                "PCU": round(pcu_total, 2),
+                "Congestion": congestion,
+            }
+        )
+        for lane in lane_metrics:
+            if not isinstance(lane, dict):
+                continue
+            counts = lane.get("Counts by class", {})
+            if isinstance(counts, dict):
+                for category, count in counts.items():
+                    category_totals[str(category).title()] = (
+                        category_totals.get(str(category).title(), 0)
+                        + int(count)
+                    )
+
+    if experiment_view == "Network Performance Overview":
+        st.subheader("Three-junction traffic overview")
+        overview_cols = st.columns(3)
+        for index, row in enumerate(overview_rows):
+            overview_cols[index % 3].metric(
+                str(row["Junction"]),
+                f"{row['Vehicles']} vehicles" if row["Vehicles"] is not None else "Unavailable",
+                f"PCU {row['PCU']} · {row['Congestion']}" if row["PCU"] is not None else "No fresh observation",
+            )
+        overview_chart = pd.DataFrame(overview_rows).set_index("Junction")
+        st.bar_chart(
+            overview_chart[["Vehicles"]].dropna()
+            if overview_chart["Vehicles"].notna().any()
+            else overview_chart[["PCU"]].fillna(0)
+        )
+        if category_totals:
+            category_df = pd.DataFrame(
+                [{"Vehicle category": category, "Detected": count}
+                 for category, count in sorted(category_totals.items())]
+            ).set_index("Vehicle category")
+            st.subheader("Vehicle categories")
+            st.bar_chart(category_df)
+        st.dataframe(
+            pd.DataFrame(overview_rows),
+            width="stretch",
+            hide_index=True,
+        )
+        st.caption(
+            "Network values are session observations from the live analyzer. Missing or stale "
+            "junction data is shown as unavailable, not invented or treated as zero."
+        )
+        return
+
+    if experiment_view == "Emergency Priority Comparison":
+        st.subheader("Fixed, adaptive and emergency-priority comparison")
+        st.info(
+            "Emergency priority is measured by controller state and safe clearance, not by "
+            "real-world throughput or waiting time in the current system."
+        )
+        corridor_state = st.session_state.green_corridor_route
+        if isinstance(corridor_state, dict):
+            comparison_rows = [
+                {
+                    "Mode": "Fixed-time replay",
+                    "Status": "Available only after an experiment run",
+                    "Measured value": "Simulation result only",
+                },
+                {
+                    "Mode": "Adaptive replay",
+                    "Status": "Available only after an experiment run",
+                    "Measured value": "Simulation result only",
+                },
+                {
+                    "Mode": "Emergency priority",
+                    "Status": str(corridor_state.get("status", "Unavailable")),
+                    "Measured value": (
+                        f"Current: {corridor_state.get('current_junction_id') or 'Complete'} · "
+                        f"Lane: {corridor_state.get('current_lane') or 'None'}"
+                    ),
+                },
+            ]
+        else:
+            comparison_rows = [
+                {"Mode": "Fixed-time replay", "Status": "No result", "Measured value": "Unavailable"},
+                {"Mode": "Adaptive replay", "Status": "No result", "Measured value": "Unavailable"},
+                {"Mode": "Emergency priority", "Status": "No active corridor", "Measured value": "Unavailable"},
+            ]
+        st.dataframe(pd.DataFrame(comparison_rows), width="stretch", hide_index=True)
+        if isinstance(st.session_state.fixed_adaptive_experiment, dict):
+            result = st.session_state.fixed_adaptive_experiment
+            if result.get("status") == "COMPLETED":
+                st.caption("Latest fixed/adaptive experiment remains available above the emergency comparison; it does not measure emergency throughput.")
+        st.caption(
+            "Do not compare emergency-priority percentage improvement until the system records "
+            "paired fixed/adaptive/emergency replay observations."
+        )
+        return
 
     junctions = cfg.get("junctions", {})
     junction_cfg = (
@@ -1637,6 +2226,27 @@ def _render_fixed_adaptive_experiment(
         ]
         st.subheader("Green-time allocation")
         st.bar_chart(allocation_chart)
+
+        green_start_records = result.get("green_start_records", [])
+        if green_start_records:
+            timeline_rows = [
+                {
+                    "Simulation elapsed (s)": float(record["simulation_elapsed_seconds"]),
+                    "Lane": str(record["lane_name"]),
+                    "Mode": str(record["mode"]),
+                    "Green duration (s)": float(record["duration_seconds"]),
+                }
+                for record in green_start_records
+            ]
+            st.subheader("Signal grant timeline")
+            timeline_df = pd.DataFrame(timeline_rows)
+            timeline_pivot = timeline_df.pivot_table(
+                index="Simulation elapsed (s)",
+                columns="Mode",
+                values="Green duration (s)",
+                aggfunc="mean",
+            ).sort_index()
+            st.line_chart(timeline_pivot)
         mode_results = result["mode_results"]
         cycle_chart = pd.DataFrame(
             [
@@ -2064,6 +2674,516 @@ def main() -> None:
         """,
         unsafe_allow_html=True,
     )
+    st.markdown(
+        """
+        <style>
+        :root {
+            --traffic-navy: #07111f;
+            --traffic-panel: #0e1b2d;
+            --traffic-panel-2: #12243a;
+            --traffic-blue: #2f80ed;
+            --traffic-cyan: #45b7d1;
+            --traffic-border: #24415f;
+            --traffic-text: #f3f7fb;
+            --traffic-muted: #a9b7c6;
+            --traffic-success: #2dd4bf;
+            --traffic-warning: #f6c85f;
+            --traffic-danger: #ef6a6a;
+        }
+
+        html, body,
+        [data-testid="stApp"],
+        [data-testid="stAppViewContainer"] {
+            background: var(--traffic-navy) !important;
+            color: var(--traffic-text) !important;
+        }
+        [data-testid="stAppViewContainer"] > .main {
+            background:
+                linear-gradient(135deg, rgba(47, 128, 237, 0.055), transparent 28%),
+                var(--traffic-navy) !important;
+        }
+        [data-testid="stHeader"] {
+            background: rgba(7, 17, 31, 0.92) !important;
+            border-bottom: 1px solid rgba(36, 65, 95, 0.72);
+        }
+        .main .block-container {
+            max-width: 1520px;
+            width: 100%;
+            min-width: 0;
+            margin: 0 auto;
+            overflow-x: hidden;
+            padding: 1.35rem 2.25rem 3.5rem !important;
+        }
+        [data-testid="stAppViewContainer"],
+        [data-testid="stMain"],
+        [data-testid="stMainBlockContainer"] {
+            min-width: 0;
+            max-width: 100%;
+            overflow-x: hidden;
+        }
+        [data-testid="stTitle"] {
+            padding: 0.25rem 0 0.4rem;
+            margin-bottom: 0.15rem;
+        }
+        [data-testid="stTitle"] h1,
+        .stTitle h1,
+        h1 {
+            width: 100%;
+            max-width: 100%;
+            color: var(--traffic-text) !important;
+            font-size: clamp(1.65rem, 2.4vw, 2.25rem);
+            font-weight: 720;
+            letter-spacing: 0 !important;
+            line-height: 1.18;
+            white-space: normal;
+            overflow-wrap: anywhere;
+            word-break: normal;
+        }
+        [data-testid="stCaptionContainer"] {
+            max-width: 100%;
+            margin-bottom: 0.65rem;
+        }
+        [data-testid="stCaptionContainer"] p {
+            color: var(--traffic-muted) !important;
+            line-height: 1.55;
+        }
+
+        [data-testid="stSidebar"] {
+            background: #091725 !important;
+            border-right: 1px solid var(--traffic-border);
+        }
+        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p,
+        [data-testid="stSidebar"] label,
+        [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p {
+            color: #c7d3df !important;
+        }
+
+        .stTabs,
+        [data-testid="stTabs"] {
+            width: 100%;
+            margin: 0.25rem 0 1.35rem;
+        }
+        .stTabs [data-baseweb="tab-list"],
+        [data-testid="stTabs"] [role="tablist"] {
+            display: flex;
+            flex-wrap: nowrap;
+            align-items: center;
+            gap: 12px;
+            width: 100%;
+            max-width: 100%;
+            overflow-x: auto;
+            overflow-y: hidden;
+            padding: 0.1rem 0 0.75rem;
+            margin: 0;
+            border: 0 !important;
+            border-radius: 0;
+            background: transparent !important;
+            scrollbar-width: thin;
+            scrollbar-color: #4c5f78 transparent;
+        }
+        .stTabs [data-baseweb="tab-list"]::-webkit-scrollbar,
+        [data-testid="stTabs"] [role="tablist"]::-webkit-scrollbar {
+            height: 6px;
+        }
+        .stTabs [data-baseweb="tab-list"]::-webkit-scrollbar-track,
+        [data-testid="stTabs"] [role="tablist"]::-webkit-scrollbar-track {
+            background: transparent;
+        }
+        .stTabs [data-baseweb="tab-list"]::-webkit-scrollbar-thumb,
+        [data-testid="stTabs"] [role="tablist"]::-webkit-scrollbar-thumb {
+            background: #4c5f78;
+            border-radius: 6px;
+        }
+        .stTabs [data-baseweb="tab"],
+        [data-testid="stTabs"] button {
+            flex: 0 0 auto;
+            height: 48px;
+            min-height: 48px;
+            margin: 0 !important;
+            padding: 12px 18px !important;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            color: #ffffff !important;
+            background: #14283C !important;
+            border: 1px solid #5b7188 !important;
+            border-bottom: 1px solid #5b7188 !important;
+            border-radius: 9px !important;
+            box-shadow: 0 4px 12px rgba(3, 10, 20, 0.18);
+            font-size: 0.88rem;
+            font-weight: 700;
+            line-height: 1.2;
+            text-align: center;
+            white-space: nowrap;
+            letter-spacing: 0;
+            transition: background-color 160ms ease, border-color 160ms ease,
+                        color 160ms ease, box-shadow 160ms ease,
+                        transform 160ms ease;
+        }
+        .stTabs [data-baseweb="tab-highlight"],
+        .stTabs [data-baseweb="tab-border"] {
+            display: none !important;
+            height: 0 !important;
+            background: transparent !important;
+        }
+        .stTabs [data-baseweb="tab"][aria-selected="false"]:hover,
+        [data-testid="stTabs"] button:hover {
+            color: #ffffff !important;
+            background: #1A3550 !important;
+            border-color: #8b80d8 !important;
+            box-shadow: 0 6px 16px rgba(3, 10, 20, 0.24);
+            transform: translateY(-1px);
+        }
+        .stTabs [data-baseweb="tab"]:focus-visible,
+        [data-testid="stTabs"] button:focus-visible {
+            outline: 2px solid #a855f7;
+            outline-offset: 3px;
+        }
+        .stTabs [data-baseweb="tab"][aria-selected="true"] {
+            color: #ffffff !important;
+            background: #7136A8 !important;
+            border: 1px solid #7136A8 !important;
+            border-bottom: 1px solid #7136A8 !important;
+            border-radius: 9px !important;
+            box-shadow: 0 7px 18px rgba(113, 54, 168, 0.32);
+        }
+
+        [data-testid="stHorizontalBlock"] {
+            align-items: stretch;
+            gap: 0.9rem;
+            margin-bottom: 0.8rem;
+        }
+        [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+            min-width: 0;
+        }
+        [data-testid="stMetric"] {
+            width: 100%;
+            min-height: 128px;
+            height: 100%;
+            padding: 1rem 1.05rem;
+            background: var(--traffic-panel) !important;
+            border: 1px solid var(--traffic-border) !important;
+            border-top: 3px solid var(--traffic-blue) !important;
+            border-radius: 8px;
+            box-shadow: 0 8px 22px rgba(0, 0, 0, 0.16);
+            overflow: hidden;
+        }
+        [data-testid="stMetricLabel"] {
+            min-height: 2.3rem;
+            color: var(--traffic-muted) !important;
+            font-size: 0.86rem;
+            line-height: 1.3;
+            white-space: normal;
+        }
+        [data-testid="stMetricValue"] {
+            color: var(--traffic-text) !important;
+            font-size: clamp(1.45rem, 2vw, 2.1rem);
+            line-height: 1.15;
+            white-space: normal;
+        }
+        [data-testid="stMetricDelta"] {
+            color: var(--traffic-cyan) !important;
+            white-space: normal;
+        }
+
+        [data-testid="stVerticalBlockBorderWrapper"] {
+            height: 100%;
+            background: var(--traffic-panel) !important;
+            border: 1px solid var(--traffic-border) !important;
+            border-radius: 8px;
+            box-shadow: 0 8px 20px rgba(0, 0, 0, 0.12);
+        }
+        [data-testid="stExpander"] {
+            background: var(--traffic-panel) !important;
+            border: 1px solid var(--traffic-border) !important;
+            border-radius: 8px;
+        }
+
+        h2, h3, h4 {
+            color: var(--traffic-text) !important;
+            letter-spacing: 0 !important;
+        }
+        h2, [data-testid="stSubheader"] {
+            margin: 1.15rem 0 0.7rem;
+        }
+        [data-testid="stSubheader"] h2 {
+            font-size: clamp(1.05rem, 1.4vw, 1.28rem);
+            font-weight: 700;
+        }
+        h4 { font-size: 1rem; }
+
+        [data-testid="stAlert"] {
+            border: 1px solid var(--traffic-border);
+            border-radius: 8px;
+            background: var(--traffic-panel-2) !important;
+        }
+        [data-testid="stAlert"] p,
+        [data-testid="stAlert"] span {
+            color: var(--traffic-text) !important;
+        }
+
+        [data-testid="stDataFrame"],
+        [data-testid="stTable"] {
+            width: 100%;
+            max-width: 100%;
+            background: var(--traffic-panel) !important;
+            border: 1px solid var(--traffic-border);
+            border-radius: 8px;
+            overflow-x: auto;
+        }
+        [data-testid="stTable"] th {
+            background: var(--traffic-panel-2) !important;
+            color: var(--traffic-text) !important;
+            border-bottom: 1px solid var(--traffic-border) !important;
+            font-weight: 700;
+        }
+        [data-testid="stTable"] td,
+        [data-testid="stTable"] th {
+            padding: 0.65rem 0.75rem;
+            text-align: left;
+            white-space: normal;
+        }
+        [data-testid="stTable"] tbody tr:nth-child(even) {
+            background: rgba(47, 128, 237, 0.035);
+        }
+
+        [data-testid="stVegaLiteChart"],
+        [data-testid="stArrowVegaLiteChart"],
+        [data-testid="stPlotlyChart"] {
+            width: 100%;
+            max-width: 100%;
+            min-height: 260px;
+            background: var(--traffic-panel) !important;
+            border: 1px solid var(--traffic-border);
+            border-radius: 8px;
+            padding: 0.35rem;
+            overflow: hidden;
+        }
+        [data-testid="stImage"] {
+            width: 100%;
+            background: var(--traffic-panel);
+            border: 1px solid var(--traffic-border);
+            border-radius: 8px;
+            overflow: hidden;
+        }
+        [data-testid="stImage"] img {
+            width: 100% !important;
+            max-height: 420px;
+            object-fit: contain;
+            border-radius: 7px;
+        }
+
+        button[kind="primary"],
+        [data-testid="stBaseButton-primary"] {
+            min-height: 44px;
+            color: #ffffff !important;
+            background: var(--traffic-blue) !important;
+            border: 1px solid #55a0ff !important;
+            border-radius: 8px;
+            font-weight: 700;
+        }
+        button[kind="secondary"],
+        [data-testid="stBaseButton-secondary"] {
+            min-height: 44px;
+            color: var(--traffic-text) !important;
+            background: var(--traffic-panel-2) !important;
+            border: 1px solid var(--traffic-border) !important;
+            border-radius: 8px;
+        }
+
+        .journey-node {
+            min-width: 0;
+            min-height: 104px;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            padding: 14px 10px;
+            border: 1px solid #5b7188;
+            border-radius: 10px;
+            background: #14283C;
+            text-align: center;
+            box-sizing: border-box;
+        }
+        .journey-node.completed {
+            border-color: #2DD4BF;
+            background: #123A3A;
+        }
+        .journey-node.active {
+            border: 2px solid #A855F7;
+            background: #7136A8;
+            box-shadow: 0 7px 18px rgba(113, 54, 168, 0.28);
+        }
+        .journey-node.pending {
+            border-color: #3E566C;
+            background: #101F30;
+        }
+        .journey-marker {
+            width: 28px;
+            height: 28px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: 50%;
+            border: 1px solid currentColor;
+            color: #FFFFFF;
+            font-size: 0.82rem;
+            font-weight: 800;
+        }
+        .journey-junction {
+            color: #FFFFFF;
+            font-size: 0.92rem;
+            font-weight: 750;
+            overflow-wrap: anywhere;
+        }
+        .journey-stage {
+            color: #DCE6F0;
+            font-size: 0.72rem;
+            font-weight: 700;
+            letter-spacing: 0;
+        }
+
+        .signal-board {
+            max-width: 760px;
+            margin: 1rem auto;
+            gap: 0.75rem;
+        }
+        .signal-arm, .signal-center {
+            background: var(--traffic-panel-2) !important;
+            border: 1px solid var(--traffic-border) !important;
+            border-radius: 8px;
+        }
+
+        @media (max-width: 900px) {
+            .main .block-container { padding: 1rem 1rem 2.5rem !important; }
+            [data-testid="stHorizontalBlock"] { gap: 0.65rem; }
+            [data-testid="stMetric"] { min-height: 116px; }
+            .stTabs [data-baseweb="tab-list"],
+            [data-testid="stTabs"] [role="tablist"] {
+                gap: 12px;
+                padding: 0.1rem 0 0.65rem;
+            }
+            .stTabs [data-baseweb="tab"],
+            [data-testid="stTabs"] button {
+                height: 46px;
+                min-height: 46px;
+                padding: 12px 18px;
+                font-size: 0.86rem;
+            }
+        }
+        @media (max-width: 700px) {
+            .main .block-container { padding: 0.75rem 0.65rem 2rem !important; }
+            [data-testid="stHorizontalBlock"] {
+                flex-wrap: wrap;
+                gap: 0.65rem;
+            }
+            [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+                flex: 1 1 calc(50% - 0.65rem) !important;
+                min-width: calc(50% - 0.65rem) !important;
+            }
+            [data-testid="stMetric"] { min-height: 112px; padding: 0.85rem; }
+            [data-testid="stMetricLabel"] { min-height: 2rem; }
+            [data-testid="stVegaLiteChart"],
+            [data-testid="stArrowVegaLiteChart"],
+            [data-testid="stPlotlyChart"] { min-height: 220px; }
+        }
+        @media (max-width: 430px) {
+            [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+                flex-basis: 100% !important;
+                min-width: 100% !important;
+            }
+            .stTabs [data-baseweb="tab-list"],
+            [data-testid="stTabs"] [role="tablist"] { gap: 12px; }
+            .stTabs [data-baseweb="tab"],
+            [data-testid="stTabs"] button { padding: 12px 18px; }
+            [data-testid="stMetric"] { min-height: 104px; }
+            [data-testid="stTitle"] h1,
+            .stTitle h1,
+            h1 { font-size: 1.55rem; }
+        }
+
+        /* Final navigation-tab override: style the clickable BaseWeb tab elements. */
+        .stTabs [data-baseweb="tab-list"] {
+            display: flex !important;
+            flex-wrap: nowrap !important;
+            align-items: center !important;
+            gap: 10px !important;
+            width: 100% !important;
+            max-width: 100% !important;
+            overflow-x: auto !important;
+            overflow-y: hidden !important;
+            background: transparent !important;
+            border: 0 !important;
+            border-bottom: 0 !important;
+        }
+        .stTabs [data-baseweb="tab"],
+        .stTabs [role="tab"] {
+            flex: 0 0 auto !important;
+            height: 48px !important;
+            min-height: 48px !important;
+            margin: 0 !important;
+            padding: 12px 16px !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            background: #14283C !important;
+            color: #FFFFFF !important;
+            border: 1px solid #6B7F95 !important;
+            border-bottom: 1px solid #6B7F95 !important;
+            border-radius: 10px !important;
+            box-shadow: none !important;
+            white-space: nowrap !important;
+            font-size: 0.88rem !important;
+            font-weight: 700 !important;
+            line-height: 1.2 !important;
+            transition: background-color 160ms ease, border-color 160ms ease,
+                        transform 160ms ease, box-shadow 160ms ease !important;
+        }
+        .stTabs [data-baseweb="tab"][aria-selected="false"]:hover,
+        .stTabs [role="tab"][aria-selected="false"]:hover {
+            background: #1A3550 !important;
+            border-color: #A855F7 !important;
+            transform: translateY(-1px);
+        }
+        .stTabs [data-baseweb="tab"][aria-selected="true"],
+        .stTabs [role="tab"][aria-selected="true"] {
+            background: #7136A8 !important;
+            color: #FFFFFF !important;
+            border: 1px solid #A855F7 !important;
+            border-bottom: 1px solid #A855F7 !important;
+            border-radius: 10px !important;
+        }
+        .stTabs [data-baseweb="tab"][aria-selected="true"]:hover,
+        .stTabs [role="tab"][aria-selected="true"]:hover {
+            background: #7D43B3 !important;
+            border-color: #C084FC !important;
+        }
+        .stTabs [data-baseweb="tab-highlight"],
+        .stTabs [data-baseweb="tab-border"],
+        .stTabs [role="tab"]::after,
+        .stTabs [data-baseweb="tab"]::after {
+            display: none !important;
+            height: 0 !important;
+            opacity: 0 !important;
+        }
+
+        [data-testid="stDataFrame"],
+        [data-testid="stTable"],
+        [data-testid="stVegaLiteChart"],
+        [data-testid="stArrowVegaLiteChart"],
+        [data-testid="stPlotlyChart"],
+        [data-testid="stImage"] {
+            width: 100% !important;
+            max-width: 100% !important;
+            min-width: 0 !important;
+            overflow-x: auto;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
     st.title("🚦 AI Automated Traffic Signal Management System")
     st.caption(
         "Video-based traffic monitoring and simulated adaptive signals. Green indicates an "
@@ -2306,12 +3426,15 @@ def main() -> None:
             "Bounding boxes show model detections in the current frame. PCU is equivalent "
             "traffic demand expressed in passenger-car units."
         )
-        video_slot = st.empty()
-        st.subheader("Vehicle types detected")
-        vehicle_counts_slot = st.empty()
+        detection_top = st.columns([2.15, 1], gap="medium")
+        video_slot = detection_top[0].empty()
+        detection_top[1].markdown("#### Vehicle types detected")
+        vehicle_counts_slot = detection_top[1].empty()
+
         st.subheader("Lane-wise vehicle counts and PCU")
-        table_slot = st.empty()
-        pcu_chart_slot = st.empty()
+        detection_bottom = st.columns([1.25, 1], gap="medium")
+        table_slot = detection_bottom[0].empty()
+        pcu_chart_slot = detection_bottom[1].empty()
 
     with section_tabs["emergency"]:
         st.subheader("Ambulance detection and emergency priority")
@@ -2319,10 +3442,12 @@ def main() -> None:
             "A dedicated ambulance-class model is required. Confidence must meet the configured "
             "threshold across consecutive frames, and the vehicle must map to exactly one lane."
         )
-        ambulance_status_slot = st.empty()
-        st.subheader("Signal safety and emergency events")
-        emergency_status_slot = st.empty()
-        emergency_events_slot = st.empty()
+        emergency_columns = st.columns([1, 1.15], gap="medium")
+        emergency_columns[0].markdown("#### Detection and priority status")
+        ambulance_status_slot = emergency_columns[0].empty()
+        emergency_columns[1].markdown("#### Signal safety and emergency events")
+        emergency_status_slot = emergency_columns[1].empty()
+        emergency_events_slot = emergency_columns[1].empty()
 
     with section_tabs["signal"]:
         st.subheader("Signal control")
@@ -2330,9 +3455,91 @@ def main() -> None:
             "Adaptive signals adjust green time to traffic demand. Yellow and all-red phases "
             "remain in place before a conflicting lane receives green."
         )
-        signal_slot = st.empty()
-        st.subheader("Signal history")
-        history_slot = st.empty()
+        signal_columns = st.columns([1.25, 1], gap="medium")
+        signal_columns[0].markdown("#### Live signal states")
+        signal_slot = signal_columns[0].empty()
+        signal_columns[1].markdown("#### Signal history")
+        history_slot = signal_columns[1].empty()
+        decision_slot = st.empty()
+
+        st.subheader("Traffic fairness monitoring")
+        fairness_junction = st.selectbox(
+            "Fairness junction",
+            options=available_junction_ids,
+            index=(
+                available_junction_ids.index(selected_junction_id)
+                if selected_junction_id in available_junction_ids
+                else 0
+            ),
+            key="fairness_junction_selector",
+        )
+        fairness_observation = st.session_state.latest_junction_observations.get(
+            fairness_junction
+        )
+        fairness_analysis = (
+            fairness_observation.get("analysis")
+            if isinstance(fairness_observation, dict)
+            else None
+        )
+        fairness_snapshot = (
+            fairness_analysis.signal_snapshot
+            if isinstance(fairness_analysis, FrameTrafficAnalysis)
+            else None
+        )
+        fairness_rows = build_fairness_monitoring_rows(
+            fairness_snapshot,
+            st.session_state.cycle_history,
+            str(fairness_junction),
+        )
+        if fairness_rows:
+            fairness_df = pd.DataFrame(fairness_rows)
+            longest_wait_rows = fairness_df[fairness_df["Longest waiting lane"] == "YES"]
+            if not longest_wait_rows.empty:
+                longest_lane = longest_wait_rows.iloc[0]["Lane"]
+                longest_skipped = int(longest_wait_rows.iloc[0]["Skipped cycles"])
+                st.warning(
+                    f"Longest skipped-cycle wait: **{longest_lane}** at **{longest_skipped}** skipped cycles."
+                )
+            else:
+                st.info("No lane is currently identified as having an anti-starvation wait.")
+            st.dataframe(fairness_df, width="stretch", hide_index=True)
+
+            intervention_count = count_anti_starvation_interventions(
+                st.session_state.cycle_history,
+                str(fairness_junction),
+            )
+            st.caption(
+                f"Anti-starvation interventions recorded: **{intervention_count}**. "
+                "This count uses controller cycle reasons containing 'Starvation Prevention'; "
+                "it is not a simulated fairness score."
+            )
+        else:
+            st.info("Fairness monitoring is unavailable until a fresh signal snapshot is available.")
+
+        st.subheader("Decision history — all three junctions")
+        decision_history_records = [
+            record
+            for record in st.session_state.cycle_history
+            if record.get("junction_id") in ("JUNCTION-1", "JUNCTION-2", "JUNCTION-3")
+        ]
+        if decision_history_records:
+            st.dataframe(
+                pd.DataFrame(decision_history_records).rename(
+                    columns={
+                        "timestamp": "Timestamp (UTC)",
+                        "junction_id": "Junction",
+                        "Green Lane": "Green lane",
+                        "Duration (s)": "Allocated green (s)",
+                        "lane_pcu": "PCU demand",
+                        "Reason": "Selection reason",
+                        "mode": "Mode",
+                    }
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+        else:
+            st.info("Decision history is unavailable until signal cycles are recorded.")
 
     with section_tabs["forecast"]:
         st.subheader("Congestion prediction")
@@ -2401,6 +3608,26 @@ def main() -> None:
             emergency_cfg=emergency_cfg,
             junction_id=selected_junction_id,
         )
+        corridor_route = st.session_state.green_corridor_route
+        if isinstance(corridor_route, dict) and corridor_route.get("status") == "ACTIVE":
+            current_junction = corridor_route.get("current_junction_id")
+            corridor_source = str(corridor_route.get("source", "demo"))
+            if current_junction == selected_junction_id:
+                junction_ids = list(corridor_route.get("junction_ids", []))
+                lane_names = list(corridor_route.get("lane_names", []))
+                try:
+                    lane_index = junction_ids.index(selected_junction_id)
+                    corridor_lane = lane_names[lane_index]
+                    analyzer.emergency_enabled = True
+                    analyzer.emergency_provider = _GreenCorridorProvider(
+                        route_id=str(corridor_route["route_id"]),
+                        junction_id=selected_junction_id,
+                        lane_name=corridor_lane,
+                        source=corridor_source,
+                    )
+                except (ValueError, IndexError, KeyError):
+                    analyzer.emergency_enabled = False
+                    analyzer.emergency_provider = None
         resize_width = int(video_cfg.get("resize_width", 960))
         effective_max_frames = int(max_frames_limit) if max_frames_limit > 0 else None
         last_recorded_cycle = -1
@@ -2661,6 +3888,11 @@ def main() -> None:
                 hide_index=True,
             )
             _render_signal_board(signal_slot, snap)
+            lane_density_map = {
+                lane_name: density
+                for lane_name, density in analysis.lane_densities.items()
+            }
+            _render_decision_explanation(decision_slot, snap, lane_density_map)
             _render_emergency_status(emergency_status_slot, analysis)
             _render_emergency_events(
                 emergency_events_slot, st.session_state.emergency_event_records
@@ -2727,6 +3959,15 @@ def main() -> None:
             hide_index=True,
         )
         _render_signal_board(signal_slot, analysis.signal_snapshot)
+        lane_density_map = {
+            lane_name: density
+            for lane_name, density in analysis.lane_densities.items()
+        }
+        _render_decision_explanation(
+            decision_slot,
+            analysis.signal_snapshot,
+            lane_density_map,
+        )
         _render_emergency_status(emergency_status_slot, analysis)
         _render_emergency_events(
             emergency_events_slot, st.session_state.emergency_event_records
@@ -2760,6 +4001,7 @@ def main() -> None:
                 mime="text/csv",
             )
     else:
+        _render_decision_explanation(decision_slot, None, None)
         video_slot.info(
             "Select a sample `.mp4` or upload a traffic video in the sidebar, then click **▶ Start Simulation**."
         )
@@ -2796,6 +4038,7 @@ def main() -> None:
             max_frames_limit=int(max_frames_limit),
             video_cfg=video_cfg,
             emergency_cfg=emergency_cfg,
+            stale_after_seconds=stale_after_seconds,
         )
 
 

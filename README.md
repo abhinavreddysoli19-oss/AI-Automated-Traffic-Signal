@@ -132,6 +132,17 @@ AUTOMATED AI TRAFFIC SIGNAL/
 
 ---
 
+## Streamlit Cloud deployment
+
+1. Commit `app.py`, `requirements.txt`, `config/settings.yaml`, `src/`, `models/yolov8n.pt`, and the Streamlit theme directory.
+2. Use `app.py` as the Streamlit entry point.
+3. No sample video is required for startup; users can upload an `.mp4` in the dashboard sidebar.
+4. Keep `models/ambulance_yolov8.pt` optional. The dashboard reports it as unavailable and continues without AI ambulance priority unless valid dedicated weights are committed and configured.
+5. Do not commit the optional ambulance dataset, local SQLite database, generated logs, `.venv/`, or uploaded temporary videos.
+6. Streamlit Cloud may recreate generated files. `data/logs/congestion_history.sqlite3` is session/runtime storage unless an external persistent database is configured.
+
+---
+
 ## 🚀 Setup & Installation (Windows PowerShell)
 
 ### 1. Create & Activate Virtual Environment

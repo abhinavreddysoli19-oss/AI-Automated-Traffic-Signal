@@ -20,6 +20,7 @@ from src.traffic_experiment import (
     TrafficObservation,
     experiment_to_csv_bytes,
     percentage_difference,
+    signed_percentage_change,
     run_fixed_adaptive_experiment,
 )
 
@@ -172,6 +173,13 @@ def test_fixed_and_adaptive_green_allocations_use_configured_timings() -> None:
     assert adaptive["average_green_seconds_by_lane"] == {"North": 5.0, "East": 7.0}
     assert result["lane_results"][0]["More green allocated"] == "Fixed"
     assert result["lane_results"][1]["More green allocated"] == "Adaptive"
+
+
+def test_signed_percentage_change_is_directional_and_handles_zero_baseline() -> None:
+    assert signed_percentage_change(20, 15) == -25.0
+    assert signed_percentage_change(20, 25) == 25.0
+    assert signed_percentage_change(0, 5) is None
+    assert signed_percentage_change(None, 5) is None
 
 
 def test_percentage_difference_uses_fixed_baseline_and_handles_zero() -> None:

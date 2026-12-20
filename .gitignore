@@ -5,7 +5,7 @@ __pycache__/
 *$py.class
 
 # Downloaded YOLO Weights & Large Media
-models/*.pt
+models/ambulance_yolov8.pt
 data/sample_videos/*.mp4
 data/sample_videos/*.avi
 data/logs/*.csv

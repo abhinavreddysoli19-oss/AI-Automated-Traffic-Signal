@@ -78,7 +78,19 @@ prediction:
 dashboard:
   stale_after_seconds: 300       # Analytics-session sample freshness; not equipment health
 
-# 8. Phase 4 example junction configurations
+# 8. Green corridor route for explicit dashboard progress or confirmed AI priority
+green_corridor:
+  route_id: "GREEN-CORRIDOR-1"
+  junction_ids:
+    - "JUNCTION-1"
+    - "JUNCTION-2"
+    - "JUNCTION-3"
+  lane_names:
+    - "Lane 2 (East)"
+    - "Lane 1 (North)"
+    - "Lane 1 (North)"
+
+# 9. Phase 4 example junction configurations
 # These remain independent: each junction needs its own observations, controller,
 # predictor, and state. The legacy sections above remain the JUNCTION-1 fallback.
 junctions:
